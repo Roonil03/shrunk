@@ -1,6 +1,53 @@
 const feed = 'https://services.swpc.noaa.gov/json/goes/primary/xrays-';
 const minute = 60_000;
+const observationStaleMs = 10 * minute;
+const snapshotFallbackMs = 10 * minute;
 const blockSize = 1024;
+
+function isStale(latestTs, now) {
+  return latestTs == null || now - latestTs > observationStaleMs;
+}
+
+export function createLiveSnapshotCache(load, { now = Date.now } = {}) {
+  let response;
+  let refreshing = false;
+  let refreshAfter = -Infinity;
+  let lastSnapshot;
+
+  async function refresh() {
+    try {
+      const snapshot = await load();
+      lastSnapshot = snapshot.count ? { snapshot, expiresAt: now() + snapshotFallbackMs } : undefined;
+      return { snapshot };
+    } catch (error) {
+      return { error, fallback: lastSnapshot };
+    } finally {
+      // Cache failed attempts too, so an outage cannot turn into a retry storm.
+      refreshAfter = now() + minute;
+      refreshing = false;
+    }
+  }
+
+  return async function getSnapshot() {
+    if (!refreshing && now() >= refreshAfter) {
+      // Reserve the attempt before creating an archive or issuing a backend call.
+      refreshing = true;
+      response = Promise.resolve().then(refresh);
+    }
+    const { snapshot, fallback, error } = await response;
+    const current = now();
+    if (!snapshot) {
+      if (fallback && current < fallback.expiresAt) {
+        return { ...fallback.snapshot, stale: true };
+      }
+      throw error;
+    }
+    if (!snapshot.stale && isStale(snapshot.points.at(-1)?.ts, current)) {
+      return { ...snapshot, stale: true };
+    }
+    return snapshot;
+  };
+}
 
 export async function fetchReadings(cursor, now, fetchImpl = fetch) {
   // A quiet site can go a day between cron runs. Overlap the previous window
@@ -65,6 +112,6 @@ export async function liveSnapshot(archive, encodeBatch, { now = Date.now, read 
   const { points, count, rawBytes, compressedBytes, updatedAt, codec, latestTs } = snapshot;
   return {
     points, count, rawBytes, compressedBytes, updatedAt, codec,
-    stale: failed || latestTs === null || now() - latestTs > 10 * minute,
+    stale: failed || isStale(latestTs, now()),
   };
 }
