@@ -28,6 +28,60 @@ impl Drop for Files {
 }
 
 #[test]
+fn stats_escapes_snapshot_series_names_without_changing_identity() {
+    use shrunk::{Db, Point, Query};
+    use std::process::Command;
+
+    let files = Files::new();
+    let path = files.db();
+    let unicode_name = "cafe\u{301}-温度-👩\u{200d}🔬";
+    let cases = [
+        ("cpu.load", "cpu.load"),
+        (unicode_name, unicode_name),
+        ("metric\n", r"metric\n"),
+        (r"metric\n", r"metric\\n"),
+        (
+            "controls\0\u{1b}\r\t\u{7f}\u{85}\u{9b}\u{202e}",
+            r"controls\0\u{1b}\r\t\u{7f}\u{85}\u{9b}\u{202e}",
+        ),
+    ];
+    let mut db = Db::new();
+    for (i, (name, _)) in cases.iter().enumerate() {
+        db.write(name, i as i64, 1.0).unwrap();
+    }
+    db.save(&path).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_shrunk"))
+        .arg("stats")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.chars().all(|ch| ch == '\n' || !ch.is_control()));
+
+    let reopened = Db::open(&path).unwrap();
+    let summaries = reopened.summaries();
+    for (i, (name, display_name)) in cases.iter().enumerate() {
+        let column = format!("{display_name:<20} ");
+        assert!(
+            stdout.lines().any(|line| line.starts_with(&column)),
+            "missing summary row for {display_name}"
+        );
+        assert!(summaries.iter().any(|summary| summary.name == *name));
+        let query = Query::new(name, i64::MIN, i64::MAX);
+        assert_eq!(
+            reopened.query(&query).unwrap().points,
+            [Point::new(i as i64, 1.0)]
+        );
+    }
+}
+
+#[test]
 fn cli_exposes_buckets_rollups_deletion_and_event_time_retention() {
     use std::process::{Command, Output};
 
