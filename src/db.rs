@@ -69,6 +69,12 @@ const MAX_BLOCK_SIZE: usize = crate::block::MAX_BLOCK_POINTS as usize;
 const MAX_DB_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_LEGACY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL_BLOCKS: usize = 1_000_000;
+#[cfg(test)]
+thread_local! {
+    static TEST_BLOCK_BUDGET: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(MAX_TOTAL_BLOCKS)
+    };
+}
 const MAX_BATCH_POINTS: usize = 1_000_000;
 const MAX_QUERY_POINTS: usize = 16_000_000;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -372,6 +378,13 @@ impl Series {
     }
 }
 
+#[derive(Default)]
+struct ReplayState {
+    compact_short_tails: bool,
+    can_compact: bool,
+    hit_block_budget: bool,
+}
+
 #[derive(Debug)]
 pub struct Db {
     block_size: usize,
@@ -512,16 +525,39 @@ impl Db {
             prev = Some(p.ts);
         }
 
-        self.apply_points(series, points, true)
+        self.apply_points(series, points, false)
     }
 
-    fn apply_points(&mut self, series: &str, points: &[Point], enforce_budget: bool) -> Result<()> {
+    fn apply_points(
+        &mut self,
+        series: &str,
+        points: &[Point],
+        merge_short_tail: bool,
+    ) -> Result<()> {
         let pending_len = self.series.get(series).map_or(0, |s| s.pending.len());
         let block_size = self.block_size;
-        let projected = self.projected_after_write(series, pending_len, points.len());
-        if enforce_budget {
-            self.ensure_block_budget(projected)?;
-        }
+        let (projected, tail) = if merge_short_tail {
+            let s = &self.series[series];
+            let tail = s.blocks.last().unwrap();
+            let before = s.blocks.len() + s.flush_block_delta(block_size);
+            let after = projected_series_blocks(
+                block_size,
+                s.blocks.len(),
+                tail.count as usize,
+                pending_len,
+                points.len(),
+            );
+            (self.projected_blocks - before + after, Some(tail))
+        } else {
+            (
+                self.projected_after_write(series, pending_len, points.len()),
+                None,
+            )
+        };
+        self.ensure_block_budget(projected)?;
+        let tail_points = tail
+            .map(|b| b.decode().map_err(Error::Format))
+            .transpose()?;
         if self.wal.is_some() {
             // A renamed replacement snapshot must survive a crash before a
             // newly acknowledged WAL record can depend on its watermark.
@@ -534,6 +570,11 @@ impl Db {
             .entry(series.to_string())
             .or_insert_with(|| Series::new(series));
         s.last_ts = points.last().map(|p| p.ts);
+        if let Some(mut prefix) = tail_points {
+            prefix.append(&mut s.pending);
+            s.blocks.pop();
+            s.pending = prefix;
+        }
         let mut remaining = points;
         if !s.pending.is_empty() {
             let room = block_size - s.pending.len();
@@ -603,8 +644,14 @@ impl Db {
     }
 
     fn ensure_block_budget(&self, projected: usize) -> Result<()> {
-        if projected > MAX_TOTAL_BLOCKS {
-            return Err(Error::Limit("snapshot block budget exceeded".into()));
+        #[cfg(test)]
+        let limit = TEST_BLOCK_BUDGET.get();
+        #[cfg(not(test))]
+        let limit = MAX_TOTAL_BLOCKS;
+        if projected > limit {
+            return Err(Error::Limit(format!(
+                "snapshot block budget exceeded ({projected} projected blocks, limit {limit})"
+            )));
         }
         Ok(())
     }
@@ -1138,21 +1185,18 @@ impl Db {
         for _ in 0..OPEN_ATTEMPTS {
             let snap_id = file_identity(path)?;
             let wal_id = file_identity(&wal_path)?;
-            let result = (|| -> Result<Db> {
-                match (&snap_id, &wal_id) {
-                    (None, None) => Err(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("no snapshot or WAL at {}", path.display()),
-                    )
-                    .into()),
-                    (None, Some(_)) => recover_from_wal(&wal_path),
-                    (Some(_), _) => {
-                        let mut db = open_snapshot(path)?;
-                        replay_wal_into(&mut db, &wal_path)?;
-                        Ok(db)
-                    }
-                }
-            })();
+            let result = match (&snap_id, &wal_id) {
+                (None, None) => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no snapshot or WAL at {}", path.display()),
+                )
+                .into()),
+                (None, Some(_)) => recover_from_wal(&wal_path),
+                (Some(_), _) => open_snapshot_and_replay(path, |db, state| {
+                    replay_wal_into(db, &wal_path, state)
+                })
+                .map(|(db, ())| db),
+            };
             let snap_after = file_identity(path)?;
             let wal_after = file_identity(&wal_path)?;
             if open_generation_changed(snap_id, snap_after, wal_id, wal_after) {
@@ -1189,7 +1233,7 @@ impl Db {
         // Take the exclusive lock before reading the snapshot so a stale
         // writer cannot replay onto an old generation and overwrite a
         // newer checkpoint.
-        let locked = Wal::lock_writer(&wal_path)?;
+        let mut locked = Wal::lock_writer(&wal_path)?;
         let result = (|| -> Result<Db> {
             let has_snapshot = match path.symlink_metadata() {
                 Ok(_) => true,
@@ -1203,28 +1247,24 @@ impl Db {
                 before_directory_sync()?;
                 sync_snapshot_parent(path)?;
             }
-            let mut db = if has_snapshot {
-                open_snapshot(path)?
+            let (mut db, wal_block_size) = if has_snapshot {
+                open_snapshot_and_replay(path, |db, state| {
+                    locked.recover(Some(db.block_size), &mut |_, series, points| {
+                        db.replay_record(series, points, state)
+                    })
+                })?
             } else {
-                Db::with_block_size(block_size)
-            };
-            let expected = if has_snapshot {
-                Some(db.block_size)
-            } else if locked.len() >= wal::WAL_HEADER_BYTES {
-                None
-            } else {
-                Some(db.block_size)
-            };
-            let (wal, wal_block_size) = locked.recover(expected, &mut |size, series, points| {
-                if !has_snapshot {
+                let mut db = Db::with_block_size(block_size);
+                let expected = (locked.len() < wal::WAL_HEADER_BYTES).then_some(db.block_size);
+                let mut state = ReplayState::default();
+                let wal_block_size = locked.recover(expected, &mut |size, series, points| {
                     db.block_size = size;
-                }
-                db.replay_record(series, points)
-            })?;
-            if !has_snapshot {
+                    db.replay_record(series, points, &mut state)
+                })?;
                 db.block_size = wal_block_size;
-            }
-            db.wal = Some(wal);
+                (db, wal_block_size)
+            };
+            db.wal = Some(locked.into_writer(wal_block_size));
             db.path = Some(path.to_path_buf());
             Ok(db)
         })();
@@ -1241,7 +1281,12 @@ impl Db {
         }
     }
 
-    fn replay_record(&mut self, series: &str, points: &[Point]) -> Result<()> {
+    fn replay_record(
+        &mut self,
+        series: &str,
+        points: &[Point],
+        state: &mut ReplayState,
+    ) -> Result<()> {
         // partition_point and the query path both require ordered timestamps.
         // A valid checksum alone does not establish that semantic invariant.
         if points.windows(2).any(|pair| pair[0].ts >= pair[1].ts) {
@@ -1249,14 +1294,33 @@ impl Db {
                 "WAL record timestamps are not strictly increasing".into(),
             ));
         }
-        let last = self.series.get(series).and_then(|s| s.last_ts);
+        let existing = self.series.get(series);
+        let last = existing.and_then(|s| s.last_ts);
         let start = match last {
             Some(last) => points.partition_point(|p| p.ts <= last),
             None => 0,
         };
         if start < points.len() {
-            validate_series_write(series, !self.series.contains_key(series), self.series.len())?;
-            self.apply_points(series, &points[start..], false)?;
+            validate_series_write(series, existing.is_none(), self.series.len())?;
+            let points = &points[start..];
+            let short_tail = existing.and_then(|s| {
+                let tail_count = s.blocks.last()?.count as usize;
+                (tail_count < self.block_size).then_some((tail_count, s.pending.len()))
+            });
+            let merge_short_tail = if let Some((tail_count, pending_len)) = short_tail {
+                let new_count = pending_len + points.len();
+                // Ordinary replay can leave a short block behind once
+                // pending and new points form a full block by themselves.
+                state.can_compact |= new_count >= self.block_size;
+                // Compact replay merges as soon as the old tail and the
+                // new points together can form a full block.
+                state.compact_short_tails && tail_count + new_count >= self.block_size
+            } else {
+                false
+            };
+            let result = self.apply_points(series, points, merge_short_tail);
+            state.hit_block_budget = matches!(result, Err(Error::Limit(_)));
+            result?;
         }
         Ok(())
     }
@@ -1483,7 +1547,32 @@ fn resolve_destination(path: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(parent)?.join(name))
 }
 
-fn replay_wal_into(db: &mut Db, wal_path: &Path) -> Result<()> {
+fn open_snapshot_and_replay<T>(
+    path: &Path,
+    mut replay: impl FnMut(&mut Db, &mut ReplayState) -> Result<T>,
+) -> Result<(Db, T)> {
+    let mut db = open_snapshot(path)?;
+    let mut state = ReplayState::default();
+    let result = match replay(&mut db, &mut state) {
+        Err(Error::Limit(_)) if state.hit_block_budget && state.can_compact => {
+            // A writer can flush a short block in memory before a later
+            // append. WAL records contain only points, so ordinary replay can
+            // leave that short block behind and need an extra block. Retry
+            // with packed tails, releasing the first reconstruction first.
+            drop(db);
+            db = open_snapshot(path)?;
+            state = ReplayState {
+                compact_short_tails: true,
+                ..Default::default()
+            };
+            replay(&mut db, &mut state)?
+        }
+        result => result?,
+    };
+    Ok((db, result))
+}
+
+fn replay_wal_into(db: &mut Db, wal_path: &Path, state: &mut ReplayState) -> Result<()> {
     let len = match wal_path.symlink_metadata() {
         Ok(meta) => meta.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1500,7 +1589,7 @@ fn replay_wal_into(db: &mut Db, wal_path: &Path) -> Result<()> {
         )));
     }
     wal::replay(wal_path, &mut |series, points| {
-        db.replay_record(series, points)
+        db.replay_record(series, points, state)
     })
 }
 
@@ -1510,8 +1599,9 @@ fn recover_from_wal(wal_path: &Path) -> Result<Db> {
     }
     let block_size = wal::read_block_size(wal_path)?;
     let mut db = Db::with_block_size(block_size);
+    let mut state = ReplayState::default();
     wal::replay(wal_path, &mut |series, points| {
-        db.replay_record(series, points)
+        db.replay_record(series, points, &mut state)
     })?;
     Ok(db)
 }
@@ -2825,6 +2915,128 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    fn with_block_budget<T>(budget: usize, run: impl FnOnce() -> T) -> T {
+        let previous = TEST_BLOCK_BUDGET.replace(budget);
+        let result = run();
+        TEST_BLOCK_BUDGET.set(previous);
+        result
+    }
+
+    fn assert_recovery_block_limit(path: &Path, projected: usize, limit: usize) {
+        for error in [Db::open(path).unwrap_err(), Db::open_rw(path).unwrap_err()] {
+            let Error::Limit(message) = error else {
+                panic!("expected recovery block limit, got {error}");
+            };
+            assert!(message.contains("WAL recovery stopped at byte"));
+            assert!(message.contains(&format!("{projected} projected blocks, limit {limit}")));
+        }
+    }
+
+    #[test]
+    fn wal_only_recovery_counts_pending_blocks_across_series() {
+        let (dir, path, mut writer) = wal_failure_fixture("wal-only-block-budget");
+        let wal_path = wal::wal_path(&path);
+        writer.write("other", 1, 1.0).unwrap();
+        drop(writer);
+        with_block_budget(2, || {
+            for db in [Db::open(&path).unwrap(), Db::open_rw(&path).unwrap()] {
+                assert_eq!(db.point_count(), 2);
+                assert_eq!(db.total_blocks(), 0);
+                assert_eq!(db.projected_blocks, 2);
+            }
+        });
+
+        let mut writer = Db::open_rw(&path).unwrap();
+        let points: Vec<_> = (2..=5).map(|ts| Point::new(ts, ts as f64)).collect();
+        writer.append("s", &points).unwrap();
+        drop(writer);
+        let mut bytes = fs::read(&wal_path).unwrap();
+        bytes.push(0);
+        fs::write(&wal_path, &bytes).unwrap();
+
+        with_block_budget(2, || assert_recovery_block_limit(&path, 3, 2));
+        assert_eq!(fs::read(&wal_path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(Db::open_rw(&path).unwrap().point_count(), 6);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_recovery_counts_snapshot_blocks_and_skips_checkpointed_points() {
+        let (dir, path, mut writer) = wal_failure_fixture("mixed-block-budget");
+        let wal_path = wal::wal_path(&path);
+        writer.write("s", 2, 2.0).unwrap();
+        let interrupted = writer.save_with_hook(&path, |stage| {
+            if stage == SaveStage::Truncate {
+                return Err(std::io::Error::other("interrupted before WAL truncation").into());
+            }
+            Ok(())
+        });
+        assert!(interrupted.is_err());
+        writer.write("s", 3, 3.0).unwrap();
+        writer.write("other", 1, 1.0).unwrap();
+        drop(writer);
+        with_block_budget(2, || {
+            for db in [Db::open(&path).unwrap(), Db::open_rw(&path).unwrap()] {
+                assert_eq!(db.point_count(), 4);
+                assert_eq!(db.total_blocks(), 1);
+                assert_eq!(db.projected_blocks, 2);
+            }
+        });
+        let mut writer = Db::open_rw(&path).unwrap();
+        writer.write("extra", 1, 1.0).unwrap();
+        drop(writer);
+        let snapshot = fs::read(&path).unwrap();
+        let wal = fs::read(&wal_path).unwrap();
+
+        with_block_budget(2, || assert_recovery_block_limit(&path, 3, 2));
+        assert_eq!(fs::read(&path).unwrap(), snapshot);
+        assert_eq!(fs::read(&wal_path).unwrap(), wal);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_recovery_packs_short_tails_when_needed_to_fit_the_budget() {
+        let (dir, path, mut writer) = wal_failure_fixture("short-tail-block-budget");
+        let wal_path = wal::wal_path(&path);
+        writer.checkpoint().unwrap();
+        let points: Vec<_> = (2..=8).map(|ts| Point::new(ts, ts as f64)).collect();
+        with_block_budget(3, || {
+            writer.append("s", &points[..3]).unwrap();
+            writer.flush("s").unwrap();
+            writer.append("s", &points[3..]).unwrap();
+            writer.write("other", 1, 1.0).unwrap();
+        });
+        assert_eq!(writer.projected_blocks, 3);
+        drop(writer);
+
+        let ordinary = Db::open(&path).unwrap();
+        assert_eq!(ordinary.projected_blocks, 4);
+        assert_eq!(ordinary.series["s"].blocks[0].count, 1);
+        drop(ordinary);
+
+        let snapshot = fs::read(&path).unwrap();
+        let wal = fs::read(&wal_path).unwrap();
+        with_block_budget(2, || assert_recovery_block_limit(&path, 3, 2));
+        assert_eq!(fs::read(&path).unwrap(), snapshot);
+        assert_eq!(fs::read(&wal_path).unwrap(), wal);
+
+        with_block_budget(3, || {
+            for db in [Db::open(&path).unwrap(), Db::open_rw(&path).unwrap()] {
+                assert_eq!(db.projected_blocks, 3);
+                assert_eq!(db.series["s"].blocks.len(), 2);
+                assert_eq!(db.series["s"].blocks[0].count, 4);
+                assert_eq!(db.point_count(), 9);
+            }
+            assert_reopened_points(&path, &[1, 2, 3, 4, 5, 6, 7, 8]);
+            let mut writer = Db::open_rw(&path).unwrap();
+            writer.checkpoint().unwrap();
+            assert_eq!(writer.total_blocks(), 3);
+        });
+        assert_eq!(Db::open(&path).unwrap().point_count(), 9);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn sum_rounding_can_depend_on_query_plan() {
         let mut db = Db::with_block_size(2);
@@ -2846,7 +3058,7 @@ mod tests {
         db.write("s", 5, 1.0).unwrap();
         let points = [Point { ts: 7, value: 1.0 }, Point { ts: 4, value: 2.0 }];
         assert!(matches!(
-            db.replay_record("s", &points),
+            db.replay_record("s", &points, &mut ReplayState::default()),
             Err(Error::Format(_))
         ));
         assert_eq!(db.point_count(), 1);

@@ -315,11 +315,18 @@ a later valid record errors out and is preserved. WAL creation uses mode
 `0600` on Unix; reads and writes reject non-regular WAL files and
 final-component symlinks. `O_NOFOLLOW` uses the correct architecture-specific
 value, and the opened descriptor is checked against the path on Unix.
-Recovery and appends have a 1 GiB WAL size ceiling. A checkpoint writes a
-snapshot, then truncates the WAL; replay skips points already present in the
-snapshot, so a crash between those two steps is safe. Readers that already
-opened a snapshot keep the old inode across a checkpoint rename and continue
-to see a stable view.
+Recovery and appends have a 1 GiB WAL size ceiling. Recovery also enforces
+the one-million-block database budget across the snapshot and replayed points,
+including pending points according to how they would be written to a snapshot.
+If ordinary replay hits the block budget and would leave a short snapshot
+block separate, recovery can retry by packing snapshot tails with the new
+points. If the recovered database exceeds the budget, both open modes return
+`Error::Limit` and preserve the database files.
+
+A checkpoint writes a snapshot, then truncates the WAL. Replay skips points
+already present in the snapshot, so a crash between those two steps is safe.
+Readers that already opened a snapshot keep the old inode across a checkpoint
+rename and continue to see a stable view.
 
 ## See also
 
