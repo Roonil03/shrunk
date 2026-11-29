@@ -113,6 +113,7 @@ test('a denied Redis lease serves the archived snapshot and caches it without to
   const cached = await demo.request();
   assert.equal(cached.status, 200);
   assert.equal(cached.body.stale, true);
+  assert.equal(cached.headers['Vercel-CDN-Cache-Control'], 'no-store');
   assert.deepEqual(cached.body.points, [aging]);
   assert.deepEqual(demo.calls, ['archive', 'lease', 'snapshot']);
 });
@@ -174,6 +175,7 @@ test('a cached fallback expires during cooldown without triggering another refre
   const fallback = await demo.request();
   assert.equal(fallback.status, 200);
   assert.equal(fallback.body.stale, true);
+  assert.equal(fallback.headers['Vercel-CDN-Cache-Control'], 'no-store');
   const attempts = [...readAndRefresh, 'archive', 'lease'];
   assert.deepEqual(demo.calls, attempts);
 

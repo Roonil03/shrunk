@@ -25,8 +25,8 @@ export function createDemoHandler({ makeArchive = createArchive, now = Date.now,
     const manualRefresh = isManualRefresh(req);
     try {
       const snapshot = await getSnapshot();
-      // Refresh clicks bypass the edge cache and share the origin's refresh budget.
-      if (!manualRefresh && snapshot.count) {
+      // Keep stale snapshots at the origin so the edge cannot extend fallback expiry.
+      if (!manualRefresh && snapshot.count && !snapshot.stale) {
         res.setHeader('Vercel-CDN-Cache-Control', 'public, s-maxage=30');
       }
       return res.status(200).json(snapshot);
