@@ -782,6 +782,24 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn escape_series_name(name: &str) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            // Escape backslashes so literal escape text remains distinguishable.
+            ch if ch == '\\' || ch.is_control() => escaped.extend(ch.escape_debug()),
+            // Unicode line separators and bidirectional formatting can also
+            // alter the appearance of surrounding table text.
+            '\u{061c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => escaped.extend(ch.escape_unicode()),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 fn print_summaries(db: &Db) {
     println!(
         "\n{:<20} {:>10} {:>8} {:>11} {:>11} {:>8} {:>8}  codecs",
@@ -802,7 +820,7 @@ fn print_summaries(db: &Db) {
             .join(", ");
         println!(
             "{:<20} {:>10} {:>8} {:>11} {:>11} {:>7.1}x {:>8.2}  {}",
-            s.name,
+            escape_series_name(&s.name),
             s.points,
             s.blocks,
             human_bytes(s.stored_bytes as u64),
@@ -1084,6 +1102,21 @@ mod cli_tests {
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn summary_name_escapes_all_terminal_control_characters() {
+        let controls: String = (0..=0x1f)
+            .chain(0x7f..=0x9f)
+            .map(|code| char::from_u32(code).unwrap())
+            .collect();
+        let escaped = escape_series_name(&controls);
+        assert!(escaped.chars().all(|ch| ch.is_ascii_graphic()));
+        assert_eq!(escaped.matches('\\').count(), controls.chars().count());
+        assert_eq!(
+            escape_series_name("left\u{2028}\u{2029}\u{2066}right\u{2069}"),
+            r"left\u{2028}\u{2029}\u{2066}right\u{2069}"
+        );
     }
 
     #[test]
