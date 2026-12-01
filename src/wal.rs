@@ -79,36 +79,37 @@ impl LockedWal {
     }
 
     /// Validate or recreate the header, replay complete records, and truncate
-    /// a torn terminal record. Returns a still-locked writer ready to append.
+    /// a torn terminal record. A replay callback error leaves the file intact
+    /// and the lock held, so the caller can retry with a fresh database.
     pub(crate) fn recover<F>(
-        self,
+        &mut self,
         expected_block_size: Option<usize>,
         apply: &mut F,
-    ) -> Result<(Wal, usize)>
+    ) -> Result<usize>
     where
         F: FnMut(usize, &str, &[Point]) -> Result<()>,
     {
         let LockedWal {
-            mut file,
+            file,
             created,
             path,
             len,
         } = self;
-        if len < WAL_HEADER_BYTES {
+        if *len < WAL_HEADER_BYTES {
             // A partial header cannot contain a committed record. Recreate it
             // instead of blocking recovery on a torn header write.
             let block_size = expected_block_size.ok_or_else(|| {
                 Error::InvalidInput("cannot initialize WAL without a block size".into())
             })?;
             file.set_len(0)?;
-            write_header(&mut file, block_size)?;
+            write_header(file, block_size)?;
             file.sync_data()?;
-            if created {
-                sync_parent_dir(&path)?;
+            if *created {
+                sync_parent_dir(path)?;
             }
-            return Ok((Wal::new(file, block_size), block_size));
+            return Ok(block_size);
         }
-        let block_size = read_header(&mut file)?;
+        let block_size = read_header(file)?;
         if block_size == 0 {
             return Err(Error::Format("WAL has zero block size".into()));
         }
@@ -119,18 +120,22 @@ impl LockedWal {
                 )));
             }
         }
-        let valid_end = scan_records(&mut file, len, true, &mut |series, points| {
+        let valid_end = scan_records(file, *len, true, &mut |series, points| {
             apply(block_size, series, points)
         })?;
-        if valid_end != len {
-            preserve_torn_tail(&path, &file, valid_end, len)?;
+        if valid_end != *len {
+            preserve_torn_tail(path, file, valid_end, *len)?;
             file.set_len(valid_end)?;
             file.sync_data()?;
         }
-        if created {
-            sync_parent_dir(&path)?;
+        if *created {
+            sync_parent_dir(path)?;
         }
-        Ok((Wal::new(file, block_size), block_size))
+        Ok(block_size)
+    }
+
+    pub(crate) fn into_writer(self, block_size: usize) -> Wal {
+        Wal::new(self.file, block_size)
     }
 }
 
@@ -190,7 +195,9 @@ impl Wal {
     where
         F: FnMut(usize, &str, &[Point]) -> Result<()>,
     {
-        Self::lock_writer(path)?.recover(expected_block_size, apply)
+        let mut locked = Self::lock_writer(path)?;
+        let block_size = locked.recover(expected_block_size, apply)?;
+        Ok((locked.into_writer(block_size), block_size))
     }
 
     /// Append one durable batch. The record is fsynced before the caller
@@ -543,7 +550,7 @@ where
 /// tail only when no later CRC-valid, decodable record can be found, even
 /// after a byte-by-byte resync of the suffix. Mid-file damage that still
 /// has a later valid record is a hard error. Returns the byte offset after
-/// the last complete record.
+/// the last complete record. Callback errors abort recovery immediately.
 fn scan_records<F>(file: &mut File, len: u64, decode: bool, apply: &mut F) -> Result<u64>
 where
     F: FnMut(&str, &[Point]) -> Result<()>,
@@ -584,7 +591,12 @@ where
         }
         if decode {
             match decode_payload(&payload) {
-                Ok((series, points)) => apply(&series, &points)?,
+                Ok((series, points)) => apply(&series, &points).map_err(|error| match error {
+                    Error::Limit(reason) => Error::Limit(format!(
+                        "WAL recovery stopped at byte {pos} ({reason}). Database files preserved."
+                    )),
+                    error => error,
+                })?,
                 Err(error) => {
                     if suffix_has_valid_record(file, pos, len)? {
                         return Err(error);
