@@ -9,7 +9,7 @@ function CopyIcon() {
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="2"
+      strokeWidth="1.75"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -28,7 +28,7 @@ function CheckIcon() {
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="2"
+      strokeWidth="1.75"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -56,23 +56,15 @@ export function CopyButton({
   return (
     <button
       type="button"
-      className={cn(
-        "relative z-10 flex h-7 w-7 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-50",
-        className
-      )}
+      className={cn("copy-btn", copied && "is-copied", className)}
       onClick={() => {
-        navigator.clipboard.writeText(code);
+        navigator.clipboard?.writeText(code);
         setCopied(true);
       }}
+      aria-live="polite"
     >
-      <span className="sr-only">Copy</span>
-      {copied ? (
-        <span className="text-emerald-400">
-          <CheckIcon />
-        </span>
-      ) : (
-        <CopyIcon />
-      )}
+      {copied ? <CheckIcon /> : <CopyIcon />}
+      <span>{copied ? "Copied" : "Copy"}</span>
     </button>
   );
 }

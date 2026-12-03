@@ -171,11 +171,13 @@ export default function LiveDemo() {
       <div className="wrap">
         <div className="sheet-head">
           <div>
-            <h2 id="live-title">A small signal from the Sun.</h2>
+            <h2 id="live-title">Live NOAA solar X-ray feed</h2>
           </div>
-          <p>GOES measures solar X-ray flux in the 0.1–0.8 nm band. This demo fetches
-            NOAA SWPC observations, stores them in shrunk-format blocks, and compares the bytes.
-            It checks for new data every minute.</p>
+          <p>
+            The GOES weather satellite measures solar X-ray flux (radiant energy per area)
+            in the 0.1 to 0.8 nm band. This demo fetches observations from NOAA SWPC every
+            minute, stores them in shrunk blocks, and compares raw and compressed sizes.
+          </p>
         </div>
 
         <div className="live-panel">
@@ -184,7 +186,7 @@ export default function LiveDemo() {
               <i aria-hidden="true" />{status}
             </span>
             <button className="live-refresh" type="button" disabled={loading} onClick={() => setAttempt(value => value + 1)}>
-              {loading ? "Checking…" : refreshed ? "Updated" : "Refresh"}
+              {loading ? "Refreshing..." : refreshed ? "Refreshed" : "Refresh"}
             </button>
           </div>
 
@@ -196,24 +198,24 @@ export default function LiveDemo() {
               </div>
               <p className="live-observed">Observed <time dateTime={new Date(latest.ts).toISOString()}>{date.format(latest.ts)}</time></p>
             </div>
-            {stale && <p className="live-notice">The feed is delayed. Showing the latest available observations; refreshes continue automatically.</p>}
+            {stale && <p className="live-notice">The feed is delayed. Showing the latest stored observations while automatic checks continue.</p>}
             <figure className="live-figure">
               <FluxChart points={points} />
-              <figcaption>Solar X-ray flux · W/m² · logarithmic scale · {integer.format(points.length)} plotted observations</figcaption>
+              <figcaption>Solar X-ray flux (W/m², logarithmic scale), {integer.format(points.length)} plotted observations</figcaption>
             </figure>
           </> : <div className="live-empty">
-            <p>{!data ? failed ? "The measurement service could not be reached." : "Fetching solar observations…" : "No solar observations have been stored yet."}</p>
-            <span>{failed ? "Try Refresh, or leave this page open to retry automatically." : "The chart will appear when measurements arrive."}</span>
+            <p>{!data ? failed ? "Could not reach the measurement service." : "Fetching solar observations..." : "No solar observations are stored yet."}</p>
+            <span>{failed ? "Click Refresh to try again, or leave this page open for automatic retries." : "The chart will appear as soon as measurements arrive."}</span>
           </div>}
 
           {data && data.count > 0 && <div className="live-storage">
             <div className="live-byte-bars" aria-label="Actual storage size comparison">
               <div className="live-byte-row"><div><span>Raw readings</span><b>{integer.format(data.rawBytes)} B</b></div><span className="live-byte-track"><span style={{ width: `${data.rawBytes / maxBytes * 100}%` }} /></span></div>
-              <div className="live-byte-row"><div><span>Shrunk-format blocks</span><b>{integer.format(data.compressedBytes)} B</b></div><span className="live-byte-track stored"><span style={{ width: `${data.compressedBytes / maxBytes * 100}%` }} /></span></div>
+              <div className="live-byte-row"><div><span>shrunk blocks</span><b>{integer.format(data.compressedBytes)} B</b></div><span className="live-byte-track stored"><span style={{ width: `${data.compressedBytes / maxBytes * 100}%` }} /></span></div>
             </div>
             <dl className="live-storage-facts">
               <div><dt>Stored readings</dt><dd>{integer.format(data.count)}</dd></div>
-              <div><dt>Raw / stored</dt><dd>{ratio === null ? "—" : `${ratio.toFixed(2)}×`}</dd></div>
+              <div><dt>Compression ratio</dt><dd>{ratio === null ? "Pending" : `${ratio.toFixed(2)}x`}</dd></div>
               <div><dt>Latest block codec</dt><dd>{data.codec ?? "Not yet sealed"}</dd></div>
             </dl>
           </div>}
@@ -224,13 +226,17 @@ export default function LiveDemo() {
               {data?.updatedAt ? (
                 <>
                   Archive updated <time dateTime={new Date(data.updatedAt).toISOString()}>{date.format(data.updatedAt)}</time>
-                  {checkedAt ? <> · Checked {clockWithSeconds.format(checkedAt)}</> : null}
+                  {checkedAt ? <>, checked {clockWithSeconds.format(checkedAt)}</> : null}
                 </>
               ) : "Observation timestamps are in local time"}
             </span>
           </div>
         </div>
-        <p className="note">Raw size counts timestamps and values. Stored size includes block overhead. This demo selects Gorilla or raw encoding for each block. Ratios vary with the observed signal.</p>
+        <p className="note">
+          Raw size counts timestamps and values, while stored size includes block headers and
+          checksums. This live demo picks either Gorilla or raw encoding per block, so the
+          ratio shifts with the incoming signal.
+        </p>
       </div>
     </section>
   );
