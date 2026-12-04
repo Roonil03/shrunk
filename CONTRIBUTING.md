@@ -212,6 +212,12 @@ comments and any sections that genuinely do not apply.
 - [ ] `cargo test --all-targets`
 - [ ] `cargo test --doc`
 
+## Visuals (required for UI changes)
+
+<!-- Attach rendered screenshots (desktop and mobile, or before/after) for any UI, layout, or styling change. -->
+
+- [ ] Attached rendered screenshots for UI changes (or N/A)
+
 ## Notes
 
 <!-- Anything reviewers should know -->
@@ -227,6 +233,8 @@ What reviewers look for:
 - **Testing**: the exact commands you ran and their results. Add new test names
   or fixtures. For codec or performance changes, include the benchmark command
   and before/after numbers.
+- **Visuals**: required for any UI, layout, or styling change. Attach rendered
+  screenshots covering desktop and mobile views (or before/after).
 - **Notes**: migration concerns, follow-up work, trade-offs, or a pointer to the
   issue. Call out anything that is intentionally not covered.
 
