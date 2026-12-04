@@ -26,11 +26,12 @@ cargo build --release
 export default function App() {
   const [active, setActive] = useState(0);
   const [scrolled, setScrolled] = useState(false);
+  const [sunPlaying, setSunPlaying] = useState(false);
   const sunRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     const sun = sunRef.current;
-    if (sun && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (sun) {
       sun.muted = true;
       void sun.play().catch(() => {});
     }
@@ -88,6 +89,8 @@ export default function App() {
             loop
             muted
             playsInline
+            onPlay={() => setSunPlaying(true)}
+            onPause={() => setSunPlaying(false)}
             preload="auto"
             poster="/solar-131-poster.jpg"
             aria-hidden="true"
@@ -177,7 +180,15 @@ export default function App() {
                   <StatsCounter value={58} suffix="-byte" className="fact-num" /> block header
                 </li>
               </ul>
-              <span className="hero-credit">NASA / SDO AIA 131 Å, extreme UV</span>
+              <span className="hero-credit">
+                NASA / SDO AIA 131 Å, extreme UV{" "}
+                <button type="button" className="sun-control" onClick={() => {
+                  const sun = sunRef.current;
+                  if (!sun) return;
+                  if (sun.paused) void sun.play().catch(() => {});
+                  else sun.pause();
+                }}>{sunPlaying ? "Pause video" : "Play video"}</button>
+              </span>
             </div>
           </div>
         </section>
