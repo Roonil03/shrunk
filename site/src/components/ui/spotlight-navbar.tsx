@@ -38,7 +38,7 @@ export function SpotlightNavbar({
       const inset = Math.min(8, Math.floor(itemRect.width * 0.18));
       const barWidth = Math.max(itemRect.width - inset * 2, 16);
       bar.style.width = `${barWidth}px`;
-      bar.style.left = `${itemRect.left - navRect.left + (itemRect.width - barWidth) / 2}px`;
+      bar.style.left = `${itemRect.left - navRect.left + nav.scrollLeft + (itemRect.width - barWidth) / 2}px`;
     };
 
     let cancelled = false;
