@@ -83,7 +83,7 @@ export function SpotlightNavbar({
       <nav
         ref={navRef}
         aria-label="Primary"
-        className="spotlight-nav spotlight-nav-bg glass-border spotlight-nav-shadow relative h-11 max-w-full overflow-hidden rounded-full transition-all duration-300"
+        className="spotlight-nav spotlight-nav-bg glass-border spotlight-nav-shadow relative h-11 max-w-full overflow-x-auto overflow-y-hidden rounded-full transition-all duration-300"
       >
         <ul className="relative z-10 flex h-full items-center px-2">
           {items.map((item, idx) => {
