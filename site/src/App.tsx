@@ -1,4 +1,7 @@
 import { useEffect, useState } from "react";
+import { SpotlightNavbar, type NavItem } from "@/components/ui/spotlight-navbar";
+import StaggerText from "@/components/ui/stagger-text";
+import StatsCounter from "@/components/ui/stats-counter";
 import { CopyButton } from "@/components/ui/copy-button";
 import LiveDemo from "@/components/live-demo";
 
@@ -8,6 +11,11 @@ const NAV = [
   { id: "queries", label: "Queries", href: "#queries" },
   { id: "codecs", label: "Codecs", href: "#codecs" },
   { id: "build", label: "Build", href: "#build" },
+];
+
+const NAV_ITEMS: NavItem[] = [
+  ...NAV.map(({ label, href }) => ({ label, href })),
+  { label: "GitHub", href: "https://github.com/shrunk-db/shrunk", external: true },
 ];
 
 const TERMINAL = `git clone https://github.com/shrunk-db/shrunk.git
@@ -59,25 +67,7 @@ export default function App() {
             <img src="/logo.svg" alt="" width={26} height={26} />
             <span>shrunk</span>
           </a>
-          <nav className="site-nav" aria-label="Primary">
-            {NAV.map((item, idx) => (
-              <a
-                key={item.id}
-                href={item.href}
-                className={active === idx ? "is-active" : undefined}
-              >
-                {item.label}
-              </a>
-            ))}
-            <a
-              className="site-nav-gh"
-              href="https://github.com/shrunk-db/shrunk"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              GitHub ↗
-            </a>
-          </nav>
+          <SpotlightNavbar items={NAV_ITEMS} activeIndex={active} className="nav-spotlight" />
         </div>
       </header>
 
@@ -100,7 +90,9 @@ export default function App() {
           <div className="hero-scrim" aria-hidden="true" />
           <div className="wrap hero-inner">
             <div className="hero-copy">
-              <h1>Store time-stamped numbers in compressed blocks</h1>
+              <h1>
+                <StaggerText delay={40}>Store time-stamped numbers in compressed blocks</StaggerText>
+              </h1>
               <p className="lede">
                 shrunk is a local Rust database for time series (numbers recorded with
                 timestamps). It packs readings into blocks of 1,024, tests applicable
@@ -164,9 +156,15 @@ export default function App() {
           <div className="hero-bar">
             <div className="wrap hero-bar-inner">
               <ul className="facts">
-                <li>6.5x smaller file</li>
-                <li>2 of 196 blocks unpacked</li>
-                <li>58-byte block header</li>
+                <li>
+                  <StatsCounter value={6.5} decimals={1} suffix="x" className="fact-num" /> smaller file
+                </li>
+                <li>
+                  <StatsCounter value={2} suffix=" of 196" className="fact-num" /> blocks unpacked
+                </li>
+                <li>
+                  <StatsCounter value={58} suffix="-byte" className="fact-num" /> block header
+                </li>
               </ul>
               <span className="hero-credit">NASA / SDO AIA 131 Å, extreme UV</span>
             </div>
