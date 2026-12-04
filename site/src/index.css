@@ -784,7 +784,7 @@
 
   @media (max-width: 900px) {
     .hero { min-height: 620px; }
-    .hero-sun { width: 1120px; height: 1120px; bottom: -460px; }
+    .hero-sun { width: 1120px; height: 1120px; top: 70px; bottom: auto; }
     .hero-inner {
       grid-template-columns: minmax(0, 1fr);
       gap: 36px;
@@ -804,7 +804,7 @@
   @media (max-width: 560px) {
     body { font-size: 16px; }
     .hero { min-height: 540px; }
-    .hero-sun { width: 820px; height: 820px; bottom: -340px; }
+    .hero-sun { width: 820px; height: 820px; }
     .hero .facts { gap: 16px 24px; }
     .blockcard-foot { font-size: 10px; }
     .codec-table th, .codec-table td { padding: 11px 0; }

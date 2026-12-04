@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { SpotlightNavbar, type NavItem } from "@/components/ui/spotlight-navbar";
 import StaggerText from "@/components/ui/stagger-text";
 import StatsCounter from "@/components/ui/stats-counter";
@@ -26,6 +26,15 @@ cargo build --release
 export default function App() {
   const [active, setActive] = useState(0);
   const [scrolled, setScrolled] = useState(false);
+  const sunRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    const sun = sunRef.current;
+    if (sun && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      sun.muted = true;
+      void sun.play().catch(() => {});
+    }
+  }, []);
 
   useEffect(() => {
     const ids = NAV.map((item) => item.id);
@@ -74,18 +83,20 @@ export default function App() {
       <main>
         <section className="hero">
           <video
+            ref={sunRef}
             className="hero-sun"
-            autoPlay
             loop
             muted
             playsInline
             preload="auto"
+            poster="/solar-131-poster.jpg"
             aria-hidden="true"
             width={1024}
             height={1024}
           >
             <source src="/solar-131-av1.mp4" type='video/mp4; codecs="av01.0.08M.08"' />
             <source src="/solar-131-hevc.mp4" type='video/mp4; codecs="hvc1"' />
+            <source src="/solar-131-h264.mp4" type="video/mp4" />
           </video>
           <div className="hero-scrim" aria-hidden="true" />
           <div className="wrap hero-inner">
