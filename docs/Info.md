@@ -215,13 +215,10 @@ only series metadata and pending points. Retention skips series whose earliest
 point is already within the window, avoiding payload copies for no-op checks.
 
 For a handle from `open_rw`, destructive maintenance and rollups are durable
-when they return successfully. Changes are prepared and validated first. The
-writer then checkpoints the old state and durably empties the WAL, followed by
-an atomic replacement snapshot with the new state. Both snapshots are written
-while holding the existing writer lock. Emptying the old WAL before publishing
-deletions prevents removed tail points from being replayed after a crash.
-This costs up to two full snapshot rewrites and introduces no new file or WAL
-format. Readers can observe the state before or after the atomic replacement;
+when they return successfully. The publish order is checked by
+`durable_deletion_never_resurrects_wal_points_and_allows_new_appends` in
+`tests/lifecycle.rs`. This costs up to two full snapshot rewrites and
+introduces no new file or WAL format. Readers can observe the state before or after the atomic replacement;
 an existing reader retains its old snapshot.
 
 As with checkpoint, an I/O error after rename can mean the new state is already
@@ -241,9 +238,11 @@ exclusive same-directory temp file, fsyncs it, renames it, then fsyncs the
 directory. The current format is v3.
 The writer rejects a snapshot larger than the reader's 64 GiB limit before
 renaming it into place.
-`FORMAT_VERSION` is the single source of truth: the magic (`SHRUNK03`), the
-writer, and the reader all derive from it. v1 and v2 files are still readable
-and are upgraded on the next save.
+`FORMAT_VERSION` is the only format constant the writer uses. Magic, the
+writer, and the new-file version all derive from it.
+`tests/spec_contract.rs` fails if a source file hardcodes `SHRUNK03` or if the
+v1 and v2 fixtures stop opening. v1 and v2 files are still readable and are
+upgraded on the next save.
 
 ```text
 magic "SHRUNK03" (8 bytes, derived from FORMAT_VERSION)

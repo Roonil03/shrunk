@@ -11,7 +11,7 @@
 //! assert_eq!(result.points.len(), 10);
 //! ```
 //!
-//! Data is grouped into blocks (default 1024 points). Each block is encoded
+//! Data is grouped into blocks ([`DEFAULT_BLOCK_POINTS`] by default). Each block is encoded
 //! using adaptive codec candidates, including Gorilla, delta-varint, RLE,
 //! and raw; selection also uses workload gates for other codecs.
 //! Blocks carry time bounds, value bounds, a sum, and a NaN flag so reads and
@@ -25,11 +25,11 @@ pub mod db;
 pub mod gen;
 mod wal;
 
-pub use block::Block;
-pub use codec::Codec;
+pub use block::{Block, BLOCK_HEADER_BYTES, BLOCK_RECORD_OVERHEAD, DOLPHIN_MIN_SKIP_RATE};
+pub use codec::{Codec, PREDICTOR_SAMPLE_POINTS, PREDICTOR_SCRATCH_BYTES};
 pub use db::{
     Agg, AggResult, CodecStat, Db, DeleteResult, Error, Predicate, Query, QueryResult, QueryStats,
-    Result, SeriesSummary, FORMAT_MAGIC, FORMAT_VERSION,
+    Result, SeriesSummary, DEFAULT_BLOCK_POINTS, FORMAT_MAGIC, FORMAT_VERSION,
 };
 
 /// One sample: a millisecond timestamp and a value.

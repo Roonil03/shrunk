@@ -103,16 +103,11 @@ infinities, `-0.0`, and negative timestamps stay covered.
 
 ### Preserve compatibility
 
-- `FORMAT_VERSION` is the single source of truth. Do not hardcode the format
-  version or magic elsewhere; derive them from it.
-- Codec IDs are persisted in block headers and are **never renumbered**. Add a
-  new ID instead of changing an existing one.
-- Keep the v1 and v2 decoders working. Saving may upgrade a legacy file, but
-  opening it must not fail.
-- Preserve the public Rust API where possible. If a change is unavoidable,
-  document it in the pull request and update the README and docs.
-- Keep the format change and the codec change separate when you can. That makes
-  review and rollback easier.
+`cargo test --test spec_contract` is the check. It fails if the core crate gains
+a runtime dependency, if `unsafe` is allowed, if a codec ID changes, if format
+magic is hardcoded, or if the v1 and v2 fixtures stop opening. Add a new codec
+ID instead of changing one. If a public API change is unavoidable, say so in
+the pull request.
 
 ### Update the documentation
 
@@ -148,19 +143,10 @@ reproduce.
 
 ## Commit messages
 
-Use a short imperative subject with a conventional prefix:
-
-```text
-feat: add Dolphin-inspired skip codec
-fix: reject duplicate timestamps in a batch
-perf: gate the predictor with a 128-point sample
-docs: split CLI and format details into docs/Info.md
-test: cover torn WAL tails
-chore: add a pull request template
-```
-
-Keep the subject under about 72 characters. Use the body to explain *why* the
-change is needed, not just what changed. Reference issues when relevant.
+`scripts/check-pr-title.sh` accepts the pull request title. The allowed prefixes
+are `feat`, `fix`, `perf`, `docs`, `test`, and `chore`, and the title must be
+at most 72 characters. `tests/spec_contract.rs` runs the script on the examples.
+Use the body to explain why the change is needed. Reference issues when relevant.
 
 ## Pull request process
 
@@ -189,57 +175,9 @@ change is needed, not just what changed. Reference issues when relevant.
 
 ### Pull request template
 
-The repository uses this template. Fill in every section; remove the HTML
-comments and any sections that genuinely do not apply.
-
-```markdown
-## Summary
-
-<!-- Briefly explain the problem being solved and the approach taken. -->
-
-## Changes
-
-- [ ] Added or updated functionality
-- [ ] Added or updated tests
-- [ ] Updated documentation (if needed)
-
-## Testing
-
-<!-- Describe the commands run and the results. -->
-
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --all-targets --locked -- -D warnings`
-- [ ] `cargo test --all-targets`
-- [ ] `cargo test --doc`
-
-## Visuals (required for UI changes)
-
-<!-- Attach rendered screenshots (desktop and mobile, or before/after) for any UI, layout, or styling change. -->
-
-- [ ] Attached rendered screenshots for UI changes (or N/A)
-
-## Notes
-
-<!-- Anything reviewers should know -->
-```
-
-What reviewers look for:
-
-- **Summary**: one or two sentences on the problem and the solution. Mention any
-  format, API, or codec-ID change.
-- **Changes**: tick the boxes that apply. Call out user-visible behaviour,
-  format, or public API changes in the summary or notes even when a box is not
-  ticked.
-- **Testing**: the exact commands you ran and their results. Add new test names
-  or fixtures. For codec or performance changes, include the benchmark command
-  and before/after numbers.
-- **Visuals**: required for any UI, layout, or styling change. Attach rendered
-  screenshots covering desktop and mobile views (or before/after).
-- **Notes**: migration concerns, follow-up work, trade-offs, or a pointer to the
-  issue. Call out anything that is intentionally not covered.
-
-If a pull request is a draft or not ready for review, say so in the title or use
-GitHub's draft pull request feature.
+GitHub inserts `.github/pull_request_template.md`. Fill in every section that
+applies. The visuals checkbox is required for a UI, layout, or styling change.
+If a pull request is a draft, say so in the title or use GitHub's draft feature.
 
 ## Reporting bugs
 

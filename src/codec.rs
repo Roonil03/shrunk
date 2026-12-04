@@ -786,6 +786,12 @@ fn dolphin_decode(bytes: &[u8], count: usize) -> Result<Vec<Point>, String> {
 const PREDICTOR_TABLE_BITS: usize = 12;
 const PREDICTOR_TABLE_SIZE: usize = 1 << PREDICTOR_TABLE_BITS;
 
+/// Points inspected before `Block::build` tries the predictor on a whole block.
+pub const PREDICTOR_SAMPLE_POINTS: usize = 128;
+
+/// Two `u64` tables, reused per thread. 2 * 4096 * 8 = 64 KiB.
+pub const PREDICTOR_SCRATCH_BYTES: usize = 2 * PREDICTOR_TABLE_SIZE * std::mem::size_of::<u64>();
+
 #[inline]
 fn predictor_index(bits: u64) -> usize {
     ((bits >> 52) as usize) & (PREDICTOR_TABLE_SIZE - 1)
@@ -795,7 +801,7 @@ fn predictor_index(bits: u64) -> usize {
 /// greedy GR prefix. Optimizing this prefix can hide a Predictor win on the
 /// full block, so only the final GR candidate uses the optimal window path.
 pub(crate) fn predictor_is_promising(points: &[Point]) -> bool {
-    let n = points.len().min(128);
+    let n = points.len().min(PREDICTOR_SAMPLE_POINTS);
     if n < 8 {
         return false;
     }

@@ -60,6 +60,9 @@ const VERSION_V2: u16 = 2;
 /// * v3: separate header CRC and payload CRC with file-backed payloads.
 pub const FORMAT_VERSION: u16 = 3;
 pub const FORMAT_MAGIC: [u8; 8] = magic_for(FORMAT_VERSION);
+
+/// Points per block when the caller does not pass a size.
+pub const DEFAULT_BLOCK_POINTS: usize = 1024;
 const MAGIC_V1: [u8; 8] = magic_for(VERSION_V1);
 const MAGIC_V2: [u8; 8] = magic_for(VERSION_V2);
 const MAX_SERIES: usize = 1_000_000;
@@ -409,7 +412,7 @@ impl Default for Db {
 
 impl Db {
     pub fn new() -> Self {
-        Self::with_block_size(1024)
+        Self::with_block_size(DEFAULT_BLOCK_POINTS)
     }
 
     pub fn with_block_size(block_size: usize) -> Self {
@@ -1213,7 +1216,7 @@ impl Db {
     /// Open for durable incremental appends. A missing database is created
     /// with the default block size; existing snapshots and WALs are replayed.
     pub fn open_rw(path: &Path) -> Result<Db> {
-        Self::open_rw_with_block_size(path, 1024)
+        Self::open_rw_with_block_size(path, DEFAULT_BLOCK_POINTS)
     }
 
     pub fn open_rw_with_block_size(path: &Path, block_size: usize) -> Result<Db> {
@@ -1275,11 +1278,7 @@ impl Db {
     }
 
     pub fn load_or_new(path: &Path) -> Result<Db> {
-        if path.exists() || wal::wal_path(path).exists() {
-            Db::open_rw(path)
-        } else {
-            Db::open_rw_with_block_size(path, 1024)
-        }
+        Db::open_rw(path)
     }
 
     fn replay_record(
@@ -2244,6 +2243,27 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_match_the_written_spec() {
+        assert_eq!(MAX_BATCH_POINTS, 1_000_000);
+        assert_eq!(MAX_QUERY_POINTS, 16_000_000);
+        assert_eq!(MAX_DB_BYTES, 64 * 1024 * 1024 * 1024);
+        assert_eq!(MAX_LEGACY_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MAX_TOTAL_BLOCKS, 1_000_000);
+        assert_eq!(MAX_SERIES, 1_000_000);
+        assert_eq!(MAX_SERIES_NAME, 1024);
+        assert_eq!(DEFAULT_BLOCK_POINTS, 1024);
+    }
+
+    #[test]
+    fn write_many_rejects_a_batch_over_one_million_points() {
+        let mut db = Db::new();
+        let points = vec![Point { ts: 0, value: 0.0 }; 1_000_001];
+        let err = db.write_many("s", &points).unwrap_err();
+        assert!(err.to_string().contains("1000000"), "{err}");
+        assert!(db.series.is_empty());
+    }
 
     #[test]
     fn checkpoints_rebind_payloads_and_release_old_snapshot() {

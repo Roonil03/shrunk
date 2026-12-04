@@ -13,6 +13,16 @@ use crate::Point;
 /// v_max(8) + sum(8) + payload_len(4) + header_crc(4).
 pub const BLOCK_HEADER_BYTES: usize = 54;
 
+/// Trailing payload checksum written after every block payload.
+pub const PAYLOAD_CRC_BYTES: usize = 4;
+
+/// Header plus payload checksum. This is the per-block cost before payload bytes.
+pub const BLOCK_RECORD_OVERHEAD: usize = BLOCK_HEADER_BYTES + PAYLOAD_CRC_BYTES;
+
+/// Dolphin is tried only when at least this fraction of adjacent XORs can take
+/// the skip path. Below this, the extra tag bit loses to Gorilla.
+pub const DOLPHIN_MIN_SKIP_RATE: f64 = 0.08;
+
 /// Upper bounds used when parsing untrusted files. They are deliberately
 /// generous for real workloads but stop a corrupt length field from causing
 /// unbounded allocation.
@@ -176,7 +186,7 @@ impl Block {
         let mut best = None;
         // Dolphin only pays off on oscillating blocks. Skip its extra bit per
         // new window elsewhere, where it cannot beat Gorilla.
-        let use_dolphin = dolphin_skip_rate(points) >= 0.08;
+        let use_dolphin = dolphin_skip_rate(points) >= DOLPHIN_MIN_SKIP_RATE;
         // Predictor tables only pay off on predictable blocks. A short sample
         // encode decides whether trying the full block is worthwhile.
         let use_predictor = predictor_is_promising(points);
@@ -383,7 +393,7 @@ impl Block {
     }
 
     pub fn stored_bytes(&self) -> usize {
-        BLOCK_HEADER_BYTES + self.payload.len() + 4
+        BLOCK_RECORD_OVERHEAD + self.payload.len()
     }
 
     pub fn raw_bytes(&self) -> u64 {
