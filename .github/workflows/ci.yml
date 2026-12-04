@@ -17,6 +17,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  pr-title:
+    name: pr title
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: check title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: bash scripts/check-pr-title.sh
+
   rustfmt:
     name: rustfmt
     runs-on: ubuntu-latest

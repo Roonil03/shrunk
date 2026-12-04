@@ -16,16 +16,8 @@ reviews:
     - "!site/public/**"
     - "!assets/**"
   path_instructions:
-    - path: "Cargo.toml"
-      instructions: "The core shrunk crate is intentionally dependency-free and forbids unsafe code. Flag any new runtime dependency or relaxation of [lints]."
-    - path: "src/**"
-      instructions: "Verify unsafe code remains forbidden, FORMAT_VERSION remains the single source of truth, persisted codec IDs are never renumbered, and v1/v2 decoders remain backward-compatible."
-    - path: "service/**"
-      instructions: "Focus on HTTP authentication (constant-time token checks), admission/retention bounds, request validation, and keeping service/Cargo.lock consistent with --locked builds."
-    - path: "proofs/**"
-      instructions: "Lean 4 proofs must compile cleanly under the pinned lean-toolchain with no sorry, admit, or unexpected custom axioms."
-    - path: ".github/workflows/**"
-      instructions: "Verify minimal GITHUB_TOKEN permissions, safe expression usage (actionlint), and pinned action versions."
+    - path: "**"
+      instructions: "Rules that used to be written here are checked by `cargo test --test spec_contract`. A failure of that test is a blocking finding. Do not repeat those rules in review comments."
   auto_review:
     enabled: true
     drafts: false

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use shrunk::gen::{generate, Pattern};
-use shrunk::{Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats};
+use shrunk::{Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, DEFAULT_BLOCK_POINTS};
 
 fn main() {
     if let Err(e) = run() {
@@ -81,6 +81,8 @@ notes:
 
 const GENERATED_BATCH_POINTS: usize = 1_000_000;
 const MAX_GENERATED_POINTS: usize = 16_000_000;
+const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CSV_POINTS: usize = 1_000_000;
 
 fn write_generated(db: &mut Db, series: &str, points: &[Point]) -> Result<(), String> {
     for chunk in points.chunks(GENERATED_BATCH_POINTS) {
@@ -127,7 +129,11 @@ fn cmd_seed(args: &[String]) -> Result<(), String> {
     let points = points_arg(args, 100_000)?;
     let interval: i64 = number(flag(args, "--interval"), "--interval", 1000)?;
     let start: i64 = number(flag(args, "--start"), "--start", 1_700_000_000_000)?;
-    let block_size: usize = number(flag(args, "--block-size"), "--block-size", 1024)?;
+    let block_size: usize = number(
+        flag(args, "--block-size"),
+        "--block-size",
+        DEFAULT_BLOCK_POINTS,
+    )?;
     require_positive(block_size, "--block-size")?;
 
     let batch = generate(pattern, points, start, interval);
@@ -158,7 +164,6 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
     let path = db_arg(args)?;
     let series = require_flag(args, "--series")?;
     let file = require_flag(args, "--file")?;
-    const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
     let input = fs::File::open(file).map_err(|e| format!("open {file}: {e}"))?;
     let meta = input.metadata().map_err(|e| format!("stat {file}: {e}"))?;
     if !meta.is_file() || meta.len() > MAX_CSV_BYTES {
@@ -390,7 +395,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let pattern_s = flag(args, "--pattern").unwrap_or("cpu");
     let pattern =
         Pattern::parse(pattern_s).ok_or_else(|| format!("unknown pattern {pattern_s:?}"))?;
-    let block_size: usize = number(flag(args, "--block-size"), "--block-size", 1024)?;
+    let block_size: usize = number(
+        flag(args, "--block-size"),
+        "--block-size",
+        DEFAULT_BLOCK_POINTS,
+    )?;
     require_positive(block_size, "--block-size")?;
     let series = "bench";
     let start = 1_700_000_000_000i64;
@@ -476,7 +485,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 fn cmd_codec_bench(args: &[String]) -> Result<(), String> {
     validate_options(args, 0, &["--points", "--block-size"], &[])?;
     let points = points_arg(args, 1_000_000)?;
-    let block_size: usize = number(flag(args, "--block-size"), "--block-size", 1024)?;
+    let block_size: usize = number(
+        flag(args, "--block-size"),
+        "--block-size",
+        DEFAULT_BLOCK_POINTS,
+    )?;
     require_positive(block_size, "--block-size")?;
     let start = 1_700_000_000_000i64;
     let interval = 1000i64;
@@ -634,7 +647,11 @@ fn cmd_segment_bench(args: &[String]) -> Result<(), String> {
         &[],
     )?;
     let points = points_arg(args, 1_000_000)?;
-    let block_size: usize = number(flag(args, "--block-size"), "--block-size", 1024)?;
+    let block_size: usize = number(
+        flag(args, "--block-size"),
+        "--block-size",
+        DEFAULT_BLOCK_POINTS,
+    )?;
     require_positive(block_size, "--block-size")?;
     let min_seg: usize = number(flag(args, "--min-seg"), "--min-seg", 128)?;
     let max_seg: usize = number(flag(args, "--max-seg"), "--max-seg", 4096)?;
@@ -714,7 +731,7 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
         ("thermostat.setpoint", Pattern::Constant),
     ];
 
-    let mut db = Db::with_block_size(1024);
+    let mut db = Db::with_block_size(DEFAULT_BLOCK_POINTS);
     let t0 = Instant::now();
     for (name, pattern) in specs {
         let batch = generate(pattern, points, start, interval);
@@ -929,7 +946,6 @@ fn db_arg(args: &[String]) -> Result<PathBuf, String> {
 /// accepted only as the first non-comment record. Every data row must contain
 /// exactly two comma-separated fields.
 fn parse_ingest_csv(text: &str) -> Result<Vec<Point>, String> {
-    const MAX_CSV_POINTS: usize = 1_000_000;
     let mut points = Vec::new();
     let mut first_record = true;
     for (index, raw_line) in text.lines().enumerate() {
@@ -1099,6 +1115,14 @@ fn temp_path(tag: &str) -> PathBuf {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn ingest_limits_match_the_written_spec() {
+        assert_eq!(MAX_CSV_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_CSV_POINTS, 1_000_000);
+        assert_eq!(GENERATED_BATCH_POINTS, 1_000_000);
+        assert_eq!(MAX_GENERATED_POINTS, 16_000_000);
+    }
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_string()).collect()

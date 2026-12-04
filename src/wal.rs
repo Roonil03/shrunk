@@ -758,6 +758,15 @@ fn checked_payload_len(name_len: usize, count: usize) -> Result<usize> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wal_limits_match_the_written_spec() {
+        assert_eq!(MAX_WAL_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(MAX_WAL_RECORD_BYTES, 128 * 1024 * 1024);
+        assert_eq!(MAX_WAL_POINTS, 16_000_000);
+        assert_eq!(MAX_SERIES_NAME, 1024);
+        assert_eq!(WAL_MAGIC, b"SHRUNKWL");
+    }
+
     fn test_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "shrunk-wal-unit-{}-{label}.wal",
