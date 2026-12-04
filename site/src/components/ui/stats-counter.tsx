@@ -48,7 +48,7 @@ export default function StatsCounter({
         io.disconnect();
         raf = requestAnimationFrame(tick);
       },
-      { rootMargin: "-80px" }
+      { rootMargin: "0px" }
     );
     io.observe(el);
 
@@ -59,7 +59,7 @@ export default function StatsCounter({
   }, [value, decimals, suffix, label]);
 
   return (
-    <span className={cn("relative inline-block", className)}>
+    <span className={cn("relative inline-block tabular-nums", className)}>
       <span className="sr-only">{label}</span>
       <span aria-hidden="true" className="invisible">
         {label}

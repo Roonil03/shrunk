@@ -19,7 +19,11 @@ export default function StaggerText({
         <span
           key={i}
           className="relative inline-block overflow-hidden"
-          style={{ verticalAlign: "top" }}
+          style={{
+            verticalAlign: "top",
+            paddingBottom: "0.14em",
+            marginBottom: "-0.14em",
+          }}
         >
           <span
             className="word inline-block will-change-transform"
