@@ -51,4 +51,3 @@ impl PartialEq for Point {
         self.ts == other.ts && self.value.to_bits() == other.value.to_bits()
     }
 }
-
