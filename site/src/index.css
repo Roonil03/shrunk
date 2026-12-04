@@ -270,6 +270,16 @@
     color: rgba(245, 246, 243, 0.62);
   }
 
+  .sun-control {
+    color: #fff;
+    background: none;
+    border: 0;
+    padding: 4px;
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
     /* ---------- block card ---------- */
 
   .blockcard {
