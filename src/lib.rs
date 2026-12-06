@@ -1,21 +1,11 @@
-//! shrunk - a small time series database that keeps data compressed and
-//! answers queries from compressed blocks.
+//! shrunk - a tiny time series database with queryable compression.
 //!
 //! ```no_run
 //! use shrunk::{Db, Query};
 //! let mut db = Db::new();
-//! for i in 0..10_000 {
-//!     db.write("cpu", 1_700_000_000_000 + i * 1000, 40.0 + (i % 10) as f64).unwrap();
-//! }
-//! let result = db.query(&Query::new("cpu", 1_700_000_000_000, 1_700_000_009_000)).unwrap();
-//! assert_eq!(result.points.len(), 10);
+//! db.write("cpu", 1_700_000_000_000, 42.0).unwrap();
+//! assert_eq!(db.query(&Query::new("cpu", 0, i64::MAX)).unwrap().points.len(), 1);
 //! ```
-//!
-//! Data is grouped into blocks ([`DEFAULT_BLOCK_POINTS`] by default). Each block is encoded
-//! using adaptive codec candidates, including Gorilla, delta-varint, RLE,
-//! and raw; selection also uses workload gates for other codecs.
-//! Blocks carry time bounds, value bounds, a sum, and a NaN flag so reads and
-//! aggregates can skip work.
 
 pub mod bits;
 pub mod block;
@@ -32,7 +22,7 @@ pub use db::{
     Result, SeriesSummary, DEFAULT_BLOCK_POINTS, FORMAT_MAGIC, FORMAT_VERSION,
 };
 
-/// One sample: a millisecond timestamp and a value.
+/// One sample: a millisecond timestamp and an `f64` value.
 #[derive(Clone, Copy, Debug)]
 pub struct Point {
     pub ts: i64,
@@ -45,7 +35,7 @@ impl Point {
     }
 }
 
-/// Bitwise equality, so NaN values compare equal when reading back a block.
+/// Bitwise equality so `NaN` values round-trip cleanly.
 impl PartialEq for Point {
     fn eq(&self, other: &Self) -> bool {
         self.ts == other.ts && self.value.to_bits() == other.value.to_bits()
