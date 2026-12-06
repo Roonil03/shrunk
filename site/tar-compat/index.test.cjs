@@ -5,10 +5,11 @@ const { createReadStream, readFileSync } = require('node:fs');
 const { link, mkdir, mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
+const { Readable } = require('node:stream');
 const { finished, pipeline } = require('node:stream/promises');
 const test = require('node:test');
-const { setImmediate } = require('node:timers/promises');
-const { createGunzip } = require('node:zlib');
+const { setImmediate, setTimeout } = require('node:timers/promises');
+const { createGunzip, gzipSync } = require('node:zlib');
 const tar = require('./index.cjs');
 
 test('preserves the archive calls used by the optional Vercel CLI dependencies', async (t) => {
@@ -33,6 +34,19 @@ test('preserves the archive calls used by the optional Vercel CLI dependencies',
 
   await pipeline(createReadStream(gzip), createGunzip(), tar.extract({ C: streamed, strip: 1 }));
   assert.equal(await readFile(join(streamed, 'payload'), 'utf8'), 'archive contents');
+
+  await t.test('drains archive padding that arrives after the tar end marker', { timeout: 5000 }, async () => {
+    const destination = join(root, 'padded');
+    await mkdir(destination);
+    const archive = await readFile(gzip);
+    const body = Readable.from((async function* () {
+      yield archive;
+      await setTimeout(40);
+      yield gzipSync(Buffer.alloc(64 * 1024));
+    })());
+    await pipeline(body, createGunzip(), tar.extract({ C: destination, strip: 1 }));
+    assert.equal(await readFile(join(destination, 'payload'), 'utf8'), 'archive contents');
+  });
 
   const entries = [];
   await pipeline(createReadStream(gzip), tar.extract({ cwd: observed, strip: 1, onentry: entry => entries.push(entry.path) }));

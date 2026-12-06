@@ -8,7 +8,11 @@ function extract({ sync, ...options }, files) {
   if (options.file || options.input) return tar.extract(options, files);
 
   const input = new PassThrough();
-  const extraction = tar.extract({ ...options, input }, files);
+  // tar can stop reading at the end marker while the caller still has padding to send.
+  const archive = input.iterator({ destroyOnReturn: false });
+  const extraction = tar.extract({ ...options, input: archive }, files).then(() => {
+    input.resume();
+  });
   const output = new Writable({
     // node-pre-gyp treats close and error as alternative completion events.
     emitClose: false,
