@@ -32,16 +32,21 @@ Run from the repository root.
 ```sh
 gzip -dc tests/fixtures/beijing-pm25-2010.csv.gz > /tmp/shrunk-beijing-pm25.csv
 cargo build --release --locked --features research --example decimal_bench
-taskset -c 4 target/release/examples/decimal_bench \
+target/release/examples/decimal_bench \
   --points 100000 --block-size 1024 --repeats 5 --csv /tmp/shrunk-beijing-pm25.csv
 cargo fmt --all --check
 cargo clippy --locked --all-targets --features research
 cargo test --locked --all-targets --features research
 ```
 
-The `csv` row uses the 8,091-point [Beijing PM2.5 fixture](../Testing.md#real-sensor-benchmark).
-The synthetic decimal and irregular workloads share identical values. Size
-includes all timestamp and value payloads. The `selected` row uses
+On Linux, `taskset -pc $$` lists the CPUs available to your shell. To pin the
+benchmark, prefix its command with `taskset -c CPU`, replacing `CPU` with one
+of those CPU numbers.
+
+The `csv` row uses all 8,091 integer readings from the
+[Beijing PM2.5 fixture](../Testing.md#real-sensor-benchmark). The synthetic
+decimal and irregular workloads share identical values. Size includes all
+timestamp and value payloads. The `selected` row uses
 `Block::build` as shipped, including its codec gates and metadata cost during
 encoding. The runner checks exact round-trips outside the measured passes.
 
@@ -68,4 +73,4 @@ so the decimal encode win over `selected` includes the cost of codec selection.
 On counters the existing Predictor remains much smaller. On oscillation and
 noise the prototype falls back to verbatim values. Keep this prototype in the
 benchmark. Its potential as a persisted candidate depends on a low-cost gate
-and results on more real fractional traces.
+and measurements on real traces with fractional readings.
