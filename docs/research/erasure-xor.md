@@ -52,13 +52,22 @@ includes the timestamp and value payloads. The `selected` row uses
 `Block::build`, including its normal selection and metadata work. The runner
 checks exact round-trips outside the measured passes.
 
+The `Decimal FOR` column uses the companion ALP-inspired benchmark with the
+same workload generator, settings, and timestamp encoding. Run these commands
+from the root of a checkout of the linked revision using the decompressed
+fixture above. [Companion benchmark at `baec229`](https://github.com/Roonil03/shrunk/blob/baec229e69958901b009ffd04e60643e1bc7eb5e/examples/decimal_bench.rs)
+
+```sh
+cargo build --release --locked --features research --example decimal_bench
+target/release/examples/decimal_bench \
+  --points 100000 --block-size 1024 --repeats 5 --csv /tmp/shrunk-beijing-pm25.csv
+```
+
 ## Results
 
 Linux Mint 22.3, Intel Core i5-8265U, x86-64, 8 logical CPUs, 7.6 GiB RAM,
 rustc 1.99.1, release LTO. Timings are medians of five passes pinned to
 logical CPU 4. `ns/point` cells show encode and decode, in that order.
-`Decimal FOR` is the ALP-inspired `decimal_bench` experiment, measured
-separately with the same runner, settings and timestamp encoding.
 
 | Workload | Selected bits/point | Best existing single codec bits/point | XOR window bits/point | Decimal FOR bits/point | Erasure XOR bits/point | XOR window ns/point | Erasure XOR ns/point |
 |---|---:|---|---:|---:|---:|---:|---:|
