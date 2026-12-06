@@ -218,8 +218,11 @@ values. A `timestamp,value` header is optional. This command runs the licensed
 
 For private traces, use a temporary directory accessible only to your account.
 The command above puts the extracted CSV and scratch snapshots in the printed
-directory. After an interruption, check that directory and remove it if the
-process has stopped and the directory remains.
+directory. After the process stops, check that directory and remove it if it
+remains. A direct run reports a cleanup failure and the remaining path before
+returning an error. On Unix, the benchmark uses `id -u` to verify that its
+resolved temporary directory and its ancestors are owned by you or root.
+Shared writable ancestors must have the sticky bit set.
 
 The CSV report gives the full logical file length and bytes per point, including
 the block headers, checksums, and database and series metadata. It also reports

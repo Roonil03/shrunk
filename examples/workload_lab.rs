@@ -45,10 +45,15 @@ fn main() -> Result<()> {
     }
 
     let dir = ScratchDir::create()?;
-    let snapshot = dir.0.join("workload.shrunk");
+    let snapshot = dir.path.join("workload.shrunk");
     let trials = (0..repeats)
         .map(|_| measure(&points, &snapshot))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>();
+    let trials = match (trials, dir.remove()) {
+        (Ok(trials), Ok(())) => trials,
+        (Err(err), Err(cleanup)) => return Err(format!("{err}\n{cleanup}").into()),
+        (Err(err), _) | (_, Err(err)) => return Err(err),
+    };
     print_metrics(name, points.len(), &trials);
     Ok(())
 }
@@ -93,28 +98,80 @@ fn read_points(reader: impl BufRead) -> Result<Vec<Point>> {
     Ok(points)
 }
 
-struct ScratchDir(PathBuf);
+struct ScratchDir {
+    path: PathBuf,
+    removed: bool,
+}
 
 impl ScratchDir {
     fn create() -> Result<Self> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let pid = std::process::id();
-        let dir = env::temp_dir().join(format!("shrunk-workload-{pid}-{nanos}"));
+        let parent = env::temp_dir().canonicalize()?;
+        let path = parent.join(format!("shrunk-workload-{pid}-{nanos}"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+
+            validate_temp_parent(&parent, effective_uid()?)?;
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
         }
         #[cfg(not(unix))]
-        fs::create_dir(&dir)?;
-        Ok(Self(dir))
+        fs::create_dir(&path)?;
+        Ok(Self {
+            path,
+            removed: false,
+        })
+    }
+
+    fn remove(mut self) -> Result<()> {
+        fs::remove_dir_all(&self.path).map_err(|err| {
+            format!(
+                "failed to remove workload files at {}: {err}",
+                self.path.display()
+            )
+        })?;
+        self.removed = true;
+        Ok(())
     }
 }
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.removed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
+}
+
+#[cfg(unix)]
+fn effective_uid() -> Result<u32> {
+    let output = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|err| format!("could not run id -u to validate the temporary directory: {err}"))?;
+    if !output.status.success() {
+        return Err("id -u failed to report the effective user ID".into());
+    }
+    Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
+}
+
+#[cfg(unix)]
+fn validate_temp_parent(parent: &Path, uid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Check from the root down so each checked ancestor protects the next entry.
+    let ancestors: Vec<_> = parent.ancestors().collect();
+    for path in ancestors.into_iter().rev() {
+        let metadata = path.symlink_metadata()?;
+        let trusted_owner = metadata.uid() == 0 || metadata.uid() == uid;
+        let shared_write = metadata.mode() & 0o022 != 0;
+        let sticky = metadata.mode() & 0o1000 != 0;
+        if !metadata.is_dir() || !trusted_owner || (shared_write && !sticky) {
+            return Err(format!("unsafe temporary directory ancestor: {}", path.display()).into());
+        }
+    }
+    Ok(())
 }
 
 struct Trial {
@@ -246,17 +303,45 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = ScratchDir::create()?;
-        let path = dir.0.clone();
+        let path = dir.path.clone();
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
-        drop(dir);
+        dir.remove()?;
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_cleanup_error_reports_the_path() -> Result<()> {
+        let dir = ScratchDir::create()?;
+        let path = dir.path.clone();
+        fs::remove_dir(&path)?;
+        let error = dir.remove().unwrap_err().to_string();
+        assert!(error.contains(&path.display().to_string()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_rejects_a_shared_writable_non_sticky_ancestor() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = ScratchDir::create()?;
+        let shared = dir.path.join("shared");
+        let child = shared.join("child");
+        fs::create_dir_all(&child)?;
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700))?;
+        let uid = effective_uid()?;
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777))?;
+        assert!(validate_temp_parent(&child, uid).is_err());
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777))?;
+        validate_temp_parent(&child, uid)?;
         Ok(())
     }
 
     #[test]
     fn deterministic_workloads_roundtrip_partial_blocks() -> Result<()> {
         let dir = ScratchDir::create()?;
-        let snapshot = dir.0.join("test.shrunk");
+        let snapshot = dir.path.join("test.shrunk");
         let count = DEFAULT_BLOCK_POINTS + 57;
         for name in workloads::NAMES {
             let points = workloads::generate(name, count);
