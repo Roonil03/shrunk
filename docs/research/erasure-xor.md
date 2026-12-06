@@ -35,12 +35,16 @@ Run from the repository root.
 ```sh
 gzip -dc tests/fixtures/beijing-pm25-2010.csv.gz > /tmp/shrunk-beijing-pm25.csv
 cargo build --release --locked --features research --example erasure_bench
-taskset -c 4 target/release/examples/erasure_bench \
+target/release/examples/erasure_bench \
   --points 100000 --block-size 1024 --repeats 5 --csv /tmp/shrunk-beijing-pm25.csv
 cargo fmt --all --check
 cargo clippy --locked --all-targets --features research
 cargo test --locked --all-targets --features research
 ```
+
+On Linux, `taskset -pc $$` lists the CPUs available to your shell. To pin the
+benchmark, prefix its command with `taskset -c CPU`, replacing `CPU` with one
+of those CPU numbers.
 
 The `csv` row uses the 8,091-point [Beijing PM2.5 fixture](../Testing.md#real-sensor-benchmark).
 The synthetic decimal and irregular workloads share identical values. Size
@@ -71,5 +75,6 @@ The ALP-inspired prototype encoded and decoded both faster (20.4 / 5.1 and
 28.8 / 15.1 ns/point respectively) and had the smallest Beijing payload.
 The integer-valued Beijing trace already has long runs of low zero bits,
 so erasure fell back to the same payload as the plain XOR comparison.
-Keep erasure in the benchmark until more fractional field data establishes
-when the extra encoding and decoding work pays off.
+Keep erasure in the benchmark until measurements on real traces with
+fractional readings establish when the extra encoding and decoding work
+pays off.
