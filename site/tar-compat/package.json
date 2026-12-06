@@ -1,0 +1,9 @@
+{
+  "name": "@shrunk-site/tar-compat",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.cjs",
+  "dependencies": {
+    "tar-v8": "npm:tar@8.1.3"
+  }
+}

@@ -9,3 +9,5 @@ Each observation has a 64-bit timestamp and a 64-bit value. The archive stores t
 Run `npm ci` and `npm run build` in this directory. For a local site with its API, use `./node_modules/.bin/vercel dev` with the preview database configured. `npm run dev` runs the static frontend. Run `npm run typecheck` and `npm test` to check the site and demo. Archive tests need a local `redis-server` executable and start an isolated instance. Website CI also opens the emitted blocks with the repository's Rust reader.
 
 To update the production deployment CLI, review the desired release and run `npm install --save-dev --save-exact --package-lock-only --ignore-scripts vercel@<version>` in this directory. Review and commit both `package.json` and `package-lock.json`.
+
+Website CI uses Node.js 24. Vercel's optional JavaScript CLI still calls tar 7 APIs. The local `tar-compat` package forwards those calls to tar 8, which requires Node.js 22 or later. When updating Vercel, check whether its dependencies have switched to the current tar API.

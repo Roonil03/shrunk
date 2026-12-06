@@ -221,6 +221,29 @@ timestamp stream. It wins 1.6% on the synthetic oscillating pattern and is not
 selected on cpu/counter/noise/saw. It is gated so blocks that cannot benefit do
 not pay the extra bit per new window.
 
+### Per-block codec selection experiment
+
+Run `cargo run --release --locked --features selection-bench --example selection`.
+The example times complete block construction, including identical metadata scans
+and Raw fallback. The exhaustive variant disables the three production gates,
+retains candidate tie order, and ignores inapplicable encoders. At 65,536
+points per series and 1,024 points per block, measured on an Intel i5-8265U
+under Linux x86_64 with rustc 1.99.1:
+
+| Input | Blocks missing the smallest payload / 64 | Gated / exhaustive block-record bytes | Gated / exhaustive ns per point |
+|---|---:|---:|---:|
+| Decimal | 26 | 165042 / 109779 | 69.9 / 78.3 |
+| Counter | 0 | 21522 / 21522 | 94.1 / 115.3 |
+| Irregular | 26 | 328117 / 293353 | 108.0 / 122.1 |
+| Oscillating | 0 | 340251 / 340251 | 121.9 / 123.5 |
+| Noise | 0 | 480185 / 480185 | 87.5 / 128.5 |
+
+The totals include the block header and checksum. The shared file and series
+headers cancel in the byte difference. Timing is the median of six alternating
+runs after one warm-up, on a shared laptop. The decimal and irregular inputs
+have the same values at different timestamps. These misses justify testing a
+more selective admission rule on independent traces before changing defaults.
+
 ### WZS — prototyped, not integrated
 
 WZS (Wang et al., 2026) combines adaptive segmentation, a genetic-algorithm
@@ -258,6 +281,50 @@ here; the named [pre-hardening baseline](BASELINE.md) lists 12.72 bits/point
 
 Not implemented or integrated into the write path; the available codecs are
 lossless.
+
+### Proposal: a per-series absolute error budget
+
+The experiment is opt-in via `cargo run --release --locked --example tolerance`.
+It transforms points in memory before measuring ordinary production block
+records. New persisted codecs and public write APIs are deferred until the
+series format and service can carry an immutable, user-visible error policy.
+
+For each finite source value x in the series' native unit, require
+|decoded − x| < 2^-7. Keep timestamps, both zero signs, infinities and all
+NaN bits exact. Clear up to 52 low fraction bits toward zero. If k fraction
+bits are cleared and one fraction unit is u, the removed magnitude is at most
+(2^k − 1)u. The implementation chooses k so 2^k u ≤ 2^-7 when k > 0.
+Applying the transform twice yields identical bits, including on WAL replay.
+
+Queries would return reconstructed values. Time-only range membership, count
+and timestamp order stay exact. Value predicates apply to reconstructed values,
+so near-threshold membership can change. Block pruning and summaries must use
+those same values. For a fixed set of n finite points, the mathematical sum
+changes by less than n/128 and the mean and extrema by less than 1/128;
+floating-point aggregation adds its usual rounding and overflow. Filtered
+aggregates over different memberships have no such bound. Existing NaN and
+infinity handling must be preserved.
+
+A production proposal would declare the budget in series metadata before its
+first write, reject policy changes on nonempty series, advertise the policy
+on HTTP reads, and version snapshots and WAL records so recovery restores
+the policy before admitting another write. Old readers must reject unsupported
+metadata. Preprocessing through today's lossless API alone would silently
+discard both the user's intent and the original values.
+
+| Input | Exact / approximate block-record bytes | Changed points / 65536 | Max absolute error |
+|---|---:|---:|---:|
+| Decimal | 165042 / 51085 | 62915 | 0.007500000 |
+| Counter | 21522 / 21522 | 0 | 0 |
+| Irregular | 328117 / 181956 | 62915 | 0.007500000 |
+| Oscillating | 340251 / 61676 | 65535 | 0.007812498 |
+| Noise | 480185 / 160913 | 65536 | 0.007812297 |
+
+Release build, rustc 1.99.1, Linux x86_64, Intel i5-8265U. Each stream used 64
+blocks of 1024 points. Sizes include existing block headers and checksums,
+exclude file/series headers, and omit the proposed policy metadata. These
+numbers measure compression opportunity for one absolute tolerance. Whether
+that error is acceptable depends on each series' units and users.
 
 ## Trade-offs and remaining gaps
 

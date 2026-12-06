@@ -174,6 +174,109 @@ Timings vary by a few percent between runs; record the command and the hardware
 when you publish results. Measured results and the research verdicts behind
 each codec are in [COMPRESSION.md](COMPRESSION.md).
 
+### Snapshot workload lab
+
+The release example measures a fresh, single-series snapshot for each workload.
+Build it once and run each workload in its own process to measure peak RSS per
+workload.
+
+```sh
+cargo build --release --locked --example workload_lab
+for workload in decimal counter irregular oscillating noise; do
+  TMPDIR=/tmp target/release/examples/workload_lab "$workload" 1000000 5
+done
+```
+
+| Workload | Values | Timestamp spacing |
+|---|---|---|
+| `decimal` | Slowly varying temperature with two decimal places and small changes in the last digit | 1 second |
+| `counter` | Consecutive even integers | 1 second |
+| `irregular` | Same values as `decimal` | Seeded 750–1,250 ms gaps, plus 30 seconds every 47 gaps |
+| `oscillating` | Alternating signs with a slowly varying sinusoidal amplitude | 1 second |
+| `noise` | Seeded pseudo-random values from 0 to 100 | 1 second |
+
+The synthetic generators live in [examples/support/workloads.rs](../examples/support/workloads.rs)
+and [src/gen.rs](../src/gen.rs) under the project's GPL-3.0-or-later license.
+Their start timestamp is 1,700,000,000,000 ms. The irregular gaps and noise
+use fixed seeds. The oscillating workload uses the platform's sine function.
+
+Use `--csv` for a real trace. The example accepts unquoted `timestamp,value`
+records with strictly increasing integer millisecond timestamps and `f64`
+values. A `timestamp,value` header is optional. This command runs the licensed
+[Beijing PM2.5 fixture](#real-sensor-benchmark).
+
+```sh
+(
+  set -eu
+  dir=$(mktemp -d)
+  trap 'rm -rf -- "$dir"' EXIT
+  printf 'Workload files: %s\n' "$dir" >&2
+  gzip -dc tests/fixtures/beijing-pm25-2010.csv.gz > "$dir/air.csv"
+  SHRUNK_WORKLOAD_SCRATCH_DIR="$dir" target/release/examples/workload_lab --csv "$dir/air.csv" 5
+)
+```
+
+For private traces, use a temporary directory accessible only to your account.
+The command above puts the extracted CSV and scratch snapshots in the printed
+directory. After the process stops, check that directory and remove it if it
+remains. A direct run reports a cleanup failure and the remaining path before
+returning an error. On Unix, the benchmark uses `/usr/bin/id -u` to verify that its
+resolved temporary directory and its ancestors are owned by you or root.
+It also accepts the reported filesystem-root owner for `/` and `/tmp` in
+UID-remapped environments, assuming those paths are controlled by the host
+administrator. Shared writable ancestors must have the sticky bit.
+
+Set `SHRUNK_WORKLOAD_SCRATCH_DIR` to choose an existing directory for scratch
+files. On non-Unix platforms this is required for CSV runs. Before running a
+private trace on those platforms, verify that the directory's permissions and
+inherited permissions restrict access to your account. The benchmark relies
+on those permissions to protect the scratch snapshots.
+
+The CSV report gives the full logical file length and bytes per point, including
+the block headers, checksums, and database and series metadata. It also reports
+payload, block overhead, and file overhead in bytes. `encode_ns_per_point`
+includes `Db::write_many` in batches of 65,536 and the final `Db::flush`.
+`decode_ns_per_point` measures a full-range `Db::query` against the reopened
+file, including payload reads, decoding, and result allocation. The timed
+range query uses the middle 1% of samples (rounded down, minimum one), with
+inclusive timestamp bounds. The report includes the number of blocks that
+range decoded. Both query results are checked bit for bit after timing.
+
+Time columns are medians across fresh builds. Save latency includes the file
+and directory syncs. Open latency includes snapshot validation, which warms
+the page cache before the full scan and range query. The peak RSS is read from
+Linux's `VmHWM` for the whole process, including input and query result vectors,
+and is reported as `NA` if unavailable. Change `TMPDIR` to measure on a different
+filesystem and record the hardware, operating system, Rust version, release
+profile, and commands when sharing timings.
+
+#### Recorded run
+
+Measured on Linux Mint 22.3 (Linux 7.0.0-44, x86_64) with an Intel Core i5-8265U
+(4 cores, 8 logical CPUs), 7.6 GiB RAM, and `/tmp` on an ext4 filesystem on a
+rotational drive. The example at `bf6979c` was built with rustc 1.99.1
+(`58cf8f9c3`) and the repository's release settings (`opt-level=3`, LTO, one
+codegen unit, `panic=abort`). The synthetic runs used the commands above with
+`65536 3` as the final arguments. The Beijing run used all 8,091 readings and
+`3` as the final argument. The benchmark shared the host with durability tests,
+and observed median save latencies ranged from 1.07 to 1.25 s.
+
+| Workload | Points | Snapshot bytes | Bytes/point | Encode ns/point | Decode ns/point | Range µs | Range blocks | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Decimal | 65,536 | 165,077 | 2.5189 | 74.22 | 25.19 | 37.46 | 2 | 4,940 |
+| Counter | 65,536 | 21,557 | 0.3289 | 98.33 | 31.98 | 43.24 | 2 | 4,756 |
+| Irregular | 65,536 | 328,152 | 5.0072 | 114.71 | 39.76 | 72.43 | 2 | 4,912 |
+| Oscillating | 65,536 | 340,286 | 5.1924 | 125.64 | 31.87 | 51.73 | 2 | 5,096 |
+| Noise | 65,536 | 480,220 | 7.3276 | 90.45 | 32.39 | 52.48 | 2 | 4,912 |
+| Beijing PM2.5 | 8,091 | 11,405 | 1.4096 | 118.95 | 35.59 | 21.56 | 1 | 2,944 |
+
+The synthetic snapshots each contain 64 blocks, with 3,712 bytes of block
+overhead and 35 bytes of file and series metadata. Their range queries return
+655 points. The Beijing snapshot contains 8 blocks, with 464 bytes of block
+overhead and 35 bytes of file and series metadata. Its range query returns 80
+points. The lab names its series `samples` and includes all seven name bytes in
+the file overhead.
+
 ## Real sensor benchmark
 
 The fixture contains all 8,091 available hourly PM2.5 readings (µg/m³) from the

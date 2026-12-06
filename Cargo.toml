@@ -6,7 +6,12 @@ rust-version = "1.89"
 description = "A tiny time series database that stores compressed blocks and queries them without fully decoding"
 license = "GPL-3.0-or-later"
 
+[[example]]
+name = "selection"
+required-features = ["selection-bench"]
+
 [features]
+selection-bench = []
 # Local opt-in: leave normal library/CLI/service builds on the serial path.
 experimental-parallel-aggregate = []
 # Exposes shared timestamp framing to the codec research examples.
@@ -16,11 +21,19 @@ research = []
 name = "shrunk"
 path = "src/main.rs"
 
+[[example]]
+name = "history_codec"
+required-features = ["research"]
+
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
+
+[[example]]
+name = "decimal_bench"
+required-features = ["research"]
 
 [lints.rust]
 unsafe_code = "forbid"
