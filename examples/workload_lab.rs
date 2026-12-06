@@ -160,11 +160,16 @@ fn effective_uid() -> Result<u32> {
 fn validate_temp_parent(parent: &Path, uid: u32) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
+    let root = Path::new("/");
+    let system_temp = Path::new("/tmp");
+    let root_owner = root.symlink_metadata()?.uid();
     // Check from the root down so each checked ancestor protects the next entry.
     let ancestors: Vec<_> = parent.ancestors().collect();
     for path in ancestors.into_iter().rev() {
         let metadata = path.symlink_metadata()?;
-        let trusted_owner = metadata.uid() == 0 || metadata.uid() == uid;
+        // The reported root owner can differ from UID 0 in a remapped namespace.
+        let system_owned = (path == root || path == system_temp) && metadata.uid() == root_owner;
+        let trusted_owner = metadata.uid() == 0 || metadata.uid() == uid || system_owned;
         let shared_write = metadata.mode() & 0o022 != 0;
         let sticky = metadata.mode() & 0o1000 != 0;
         if !metadata.is_dir() || !trusted_owner || (shared_write && !sticky) {

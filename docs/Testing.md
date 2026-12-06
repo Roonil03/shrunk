@@ -222,7 +222,8 @@ directory. After the process stops, check that directory and remove it if it
 remains. A direct run reports a cleanup failure and the remaining path before
 returning an error. On Unix, the benchmark uses `id -u` to verify that its
 resolved temporary directory and its ancestors are owned by you or root.
-Shared writable ancestors must have the sticky bit set.
+It also accepts the reported filesystem-root owner for `/` and `/tmp` in
+UID-remapped environments. Shared writable ancestors must have the sticky bit.
 
 The CSV report gives the full logical file length and bytes per point, including
 the block headers, checksums, and database and series metadata. It also reports
