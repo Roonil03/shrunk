@@ -209,11 +209,17 @@ values. A `timestamp,value` header is optional. This command runs the licensed
 (
   set -eu
   dir=$(mktemp -d)
-  trap 'rm -rf "$dir"' EXIT
+  trap 'rm -rf -- "$dir"' EXIT
+  printf 'Workload files: %s\n' "$dir" >&2
   gzip -dc tests/fixtures/beijing-pm25-2010.csv.gz > "$dir/air.csv"
-  TMPDIR=/tmp target/release/examples/workload_lab --csv "$dir/air.csv" 5
+  TMPDIR="$dir" target/release/examples/workload_lab --csv "$dir/air.csv" 5
 )
 ```
+
+For private traces, use a temporary directory accessible only to your account.
+The command above puts the extracted CSV and scratch snapshots in the printed
+directory. After an interruption, check that directory and remove it if the
+process has stopped and the directory remains.
 
 The CSV report gives the full logical file length and bytes per point, including
 the block headers, checksums, and database and series metadata. It also reports

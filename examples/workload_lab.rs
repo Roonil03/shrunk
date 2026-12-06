@@ -100,6 +100,12 @@ impl ScratchDir {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let pid = std::process::id();
         let dir = env::temp_dir().join(format!("shrunk-workload-{pid}-{nanos}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        #[cfg(not(unix))]
         fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
@@ -233,6 +239,19 @@ fn peak_rss_kib() -> Option<String> {
 mod tests {
     use super::*;
     use shrunk::BLOCK_RECORD_OVERHEAD;
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_directory_is_private_and_removed() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = ScratchDir::create()?;
+        let path = dir.0.clone();
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+        drop(dir);
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn deterministic_workloads_roundtrip_partial_blocks() -> Result<()> {
