@@ -31,6 +31,10 @@ lto = true
 codegen-units = 1
 panic = "abort"
 
+[[example]]
+name = "decimal_bench"
+required-features = ["research"]
+
 [lints.rust]
 unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
