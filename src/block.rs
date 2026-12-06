@@ -178,6 +178,16 @@ impl BlockMetadata {
 
 impl Block {
     pub fn build(points: &[Point]) -> Block {
+        Self::build_policy::<true>(points)
+    }
+
+    #[cfg(feature = "selection-bench")]
+    #[doc(hidden)]
+    pub fn build_exhaustive(points: &[Point]) -> Block {
+        Self::build_policy::<false>(points)
+    }
+
+    fn build_policy<const GATED: bool>(points: &[Point]) -> Block {
         assert!(!points.is_empty(), "cannot build an empty block");
         let metadata = BlockMetadata::from_points(points);
 
@@ -186,10 +196,10 @@ impl Block {
         let mut best = None;
         // Dolphin only pays off on oscillating blocks. Skip its extra bit per
         // new window elsewhere, where it cannot beat Gorilla.
-        let use_dolphin = dolphin_skip_rate(points) >= DOLPHIN_MIN_SKIP_RATE;
+        let use_dolphin = !GATED || dolphin_skip_rate(points) >= DOLPHIN_MIN_SKIP_RATE;
         // Predictor tables only pay off on predictable blocks. A short sample
         // encode decides whether trying the full block is worthwhile.
-        let use_predictor = predictor_is_promising(points);
+        let use_predictor = !GATED || predictor_is_promising(points);
         for codec in Codec::CANDIDATES {
             if codec == Codec::Dolphin && !use_dolphin {
                 continue;
@@ -199,7 +209,8 @@ impl Block {
             }
             // Without adjacent equal values RLE needs one run per point:
             // at least three varints and eight value bytes per run, plus the count.
-            if codec == Codec::Rle
+            if GATED
+                && codec == Codec::Rle
                 && best_size <= 1 + 11 * points.len()
                 && points
                     .windows(2)
