@@ -221,6 +221,29 @@ timestamp stream. It wins 1.6% on the synthetic oscillating pattern and is not
 selected on cpu/counter/noise/saw. It is gated so blocks that cannot benefit do
 not pay the extra bit per new window.
 
+### Per-block codec selection experiment
+
+Run `cargo run --release --locked --features selection-bench --example selection`.
+The example times complete block construction, including identical metadata scans
+and Raw fallback. The exhaustive variant disables the three production gates,
+retains candidate tie order, and ignores inapplicable encoders. At 65,536
+points per series and 1,024 points per block, measured on an Intel i5-8265U
+under Linux x86_64 with rustc 1.99.1:
+
+| Input | Blocks missing the smallest payload / 64 | Gated / exhaustive block-record bytes | Gated / exhaustive ns per point |
+|---|---:|---:|---:|
+| Decimal | 26 | 165042 / 109779 | 69.9 / 78.3 |
+| Counter | 0 | 21522 / 21522 | 94.1 / 115.3 |
+| Irregular | 26 | 328117 / 293353 | 108.0 / 122.1 |
+| Oscillating | 0 | 340251 / 340251 | 121.9 / 123.5 |
+| Noise | 0 | 480185 / 480185 | 87.5 / 128.5 |
+
+The totals include the block header and checksum. The shared file and series
+headers cancel in the byte difference. Timing is the median of six alternating
+runs after one warm-up, on a shared laptop. The decimal and irregular inputs
+have the same values at different timestamps. These misses justify testing a
+more selective admission rule on independent traces before changing defaults.
+
 ### WZS — prototyped, not integrated
 
 WZS (Wang et al., 2026) combines adaptive segmentation, a genetic-algorithm
@@ -353,26 +376,3 @@ Whole-file CPU changed from 56.09 to 54.37 bits/point; oscillating changed
 from 59.97 to 41.51. These are synthetic results, not a universal size or
 throughput guarantee; timings were affected by shared system load and are not
 compared here.
-
-### Per-block codec selection experiment
-
-Run `cargo run --release --locked --features selection-bench --example selection`.
-The example times complete block construction, including identical metadata scans
-and Raw fallback. The exhaustive variant disables the three production gates,
-retains candidate tie order, and ignores inapplicable encoders. At 65,536
-points per series and 1,024 points per block, measured on an Intel i5-8265U
-under Linux x86_64 with rustc 1.99.1:
-
-| Input | Blocks missing the smallest payload / 64 | Gated / exhaustive block-record bytes | Gated / exhaustive ns per point |
-|---|---:|---:|---:|
-| Decimal | 26 | 165042 / 109779 | 69.9 / 78.3 |
-| Counter | 0 | 21522 / 21522 | 94.1 / 115.3 |
-| Irregular | 26 | 328117 / 293353 | 108.0 / 122.1 |
-| Oscillating | 0 | 340251 / 340251 | 121.9 / 123.5 |
-| Noise | 0 | 480185 / 480185 | 87.5 / 128.5 |
-
-The totals include the block header and checksum. The shared file and series
-headers cancel in the byte difference. Timing is the median of six alternating
-runs after one warm-up, on a shared laptop. The decimal and irregular inputs
-have the same values at different timestamps. These misses justify testing a
-more selective admission rule on independent traces before changing defaults.
