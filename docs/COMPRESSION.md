@@ -282,6 +282,50 @@ here; the named [pre-hardening baseline](BASELINE.md) lists 12.72 bits/point
 Not implemented or integrated into the write path; the available codecs are
 lossless.
 
+### Proposal: a per-series absolute error budget
+
+The experiment is opt-in via `cargo run --release --locked --example tolerance`.
+It transforms points in memory before measuring ordinary production block
+records. New persisted codecs and public write APIs are deferred until the
+series format and service can carry an immutable, user-visible error policy.
+
+For each finite source value x in the series' native unit, require
+|decoded − x| < 2^-7. Keep timestamps, both zero signs, infinities and all
+NaN bits exact. Clear up to 52 low fraction bits toward zero. If k fraction
+bits are cleared and one fraction unit is u, the removed magnitude is at most
+(2^k − 1)u. The implementation chooses k so 2^k u ≤ 2^-7 when k > 0.
+Applying the transform twice yields identical bits, including on WAL replay.
+
+Queries would return reconstructed values. Time-only range membership, count
+and timestamp order stay exact. Value predicates apply to reconstructed values,
+so near-threshold membership can change. Block pruning and summaries must use
+those same values. For a fixed set of n finite points, the mathematical sum
+changes by less than n/128 and the mean and extrema by less than 1/128;
+floating-point aggregation adds its usual rounding and overflow. Filtered
+aggregates over different memberships have no such bound. Existing NaN and
+infinity handling must be preserved.
+
+A production proposal would declare the budget in series metadata before its
+first write, reject policy changes on nonempty series, advertise the policy
+on HTTP reads, and version snapshots and WAL records so recovery restores
+the policy before admitting another write. Old readers must reject unsupported
+metadata. Preprocessing through today's lossless API alone would silently
+discard both the user's intent and the original values.
+
+| Input | Exact / approximate block-record bytes | Changed points / 65536 | Max absolute error |
+|---|---:|---:|---:|
+| Decimal | 165042 / 51085 | 62915 | 0.007500000 |
+| Counter | 21522 / 21522 | 0 | 0 |
+| Irregular | 328117 / 181956 | 62915 | 0.007500000 |
+| Oscillating | 340251 / 61676 | 65535 | 0.007812498 |
+| Noise | 480185 / 160913 | 65536 | 0.007812297 |
+
+Release build, rustc 1.99.1, Linux x86_64, Intel i5-8265U. Each stream used 64
+blocks of 1024 points. Sizes include existing block headers and checksums,
+exclude file/series headers, and omit the proposed policy metadata. These
+numbers measure compression opportunity for one absolute tolerance. Whether
+that error is acceptable depends on each series' units and users.
+
 ## Trade-offs and remaining gaps
 
 - Ingest is slower on non-predictable data because the predictor gate encodes a
