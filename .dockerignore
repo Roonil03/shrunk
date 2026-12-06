@@ -4,6 +4,8 @@
 !LICENSE
 !src
 !src/**
+!examples
+!examples/**
 !service
 service/**
 !service/Cargo.toml
