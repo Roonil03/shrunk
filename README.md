@@ -114,6 +114,8 @@ the label on the box.
   authenticated API, and publishing images.
 - [Architecture](docs/Architecture.md): blocks, codecs, headers, and the query
   path.
+- [Lossless XOR history experiment](docs/HISTORY_CODEC.md) compares bucketed
+  and recent-history XOR coding.
 - [CLI, library, and on-disk format](docs/Info.md): commands, the Rust API, the
   v3 file layout, and the write-ahead log.
 - [Testing and benchmarks](docs/Testing.md): test commands, coverage, and
