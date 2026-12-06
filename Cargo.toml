@@ -14,10 +14,16 @@ required-features = ["selection-bench"]
 selection-bench = []
 # Local opt-in: leave normal library/CLI/service builds on the serial path.
 experimental-parallel-aggregate = []
+# Exposes shared timestamp framing to the codec research examples.
+research = []
 
 [[bin]]
 name = "shrunk"
 path = "src/main.rs"
+
+[[example]]
+name = "history_codec"
+required-features = ["research"]
 
 [profile.release]
 opt-level = 3

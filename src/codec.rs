@@ -545,6 +545,32 @@ fn decode_ts_rle(
     Ok(timestamps)
 }
 
+/// Timestamp framing shared by out-of-tree codec experiments.
+#[cfg(feature = "research")]
+#[doc(hidden)]
+pub mod research {
+    use super::{decode_ts_rle, encode_ts_rle, MAX_DECODE_POINTS};
+    use crate::Point;
+
+    pub fn encode_timestamps(points: &[Point], out: &mut Vec<u8>) {
+        if !points.is_empty() {
+            encode_ts_rle(points, out);
+        }
+    }
+
+    pub fn decode_timestamps(bytes: &[u8], count: usize) -> Result<(Vec<i64>, &[u8]), String> {
+        if count == 0 {
+            return Ok((Vec::new(), bytes));
+        }
+        if count > MAX_DECODE_POINTS {
+            return Err(format!("research: point count exceeds {MAX_DECODE_POINTS}"));
+        }
+        let mut pos = 0;
+        let timestamps = decode_ts_rle(bytes, &mut pos, count, "research")?;
+        Ok((timestamps, &bytes[pos..]))
+    }
+}
+
 fn gorilla_rle_encode(points: &[Point]) -> Vec<u8> {
     let choices = optimal_xor_choices(points);
     gorilla_rle_encode_with_choices(points, choices.as_deref())
@@ -1725,3 +1751,27 @@ mod tests {
 #[cfg(kani)]
 #[path = "codec_verification.rs"]
 mod verification;
+#[cfg(feature = "research")]
+#[test]
+fn research_timestamp_prefix_matches_production_codecs() {
+    let points = [
+        Point::new(i64::MIN, -0.0),
+        Point::new(-1, f64::INFINITY),
+        Point::new(-1, 42.0),
+        Point::new(i64::MAX, f64::NAN),
+    ];
+    for count in 1..=points.len() {
+        let sample = &points[..count];
+        let mut expected_prefix = Vec::new();
+        research::encode_timestamps(sample, &mut expected_prefix);
+        for codec in [Codec::GorillaRle, Codec::Dolphin, Codec::Predictor] {
+            let payload = codec.encode(sample).unwrap();
+            let (timestamps, values) = research::decode_timestamps(&payload, count).unwrap();
+            assert!(timestamps.into_iter().eq(sample.iter().map(|p| p.ts)));
+            assert_eq!(&payload[..payload.len() - values.len()], expected_prefix);
+            assert!(!values.is_empty());
+        }
+    }
+    assert!(research::decode_timestamps(&[0], 3).is_err());
+    assert!(research::decode_timestamps(&[], MAX_DECODE_POINTS + 1).is_err());
+}
