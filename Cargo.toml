@@ -9,6 +9,8 @@ license = "GPL-3.0-or-later"
 [features]
 # Local opt-in: leave normal library/CLI/service builds on the serial path.
 experimental-parallel-aggregate = []
+# Exposes shared timestamp framing to the codec research examples.
+research = []
 
 [[bin]]
 name = "shrunk"
