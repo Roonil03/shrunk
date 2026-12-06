@@ -16,6 +16,10 @@ research = []
 name = "shrunk"
 path = "src/main.rs"
 
+[[example]]
+name = "history_codec"
+required-features = ["research"]
+
 [profile.release]
 opt-level = 3
 lto = true
