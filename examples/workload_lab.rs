@@ -17,8 +17,10 @@ const SERIES: &str = "samples";
 const DEFAULT_POINTS: usize = 1_000_000;
 const DEFAULT_REPEATS: usize = 5;
 const BATCH_POINTS: usize = 64 * DEFAULT_BLOCK_POINTS;
+const SCRATCH_PARENT_ENV: &str = "SHRUNK_WORKLOAD_SCRATCH_DIR";
 const USAGE: &str =
-    "usage: workload_lab <workload> [points] [repeats]\n       workload_lab --csv <path> [repeats]";
+    "usage: workload_lab <workload> [points] [repeats]\n       workload_lab --csv <path> [repeats]\n\
+     CSV on non-Unix platforms requires SHRUNK_WORKLOAD_SCRATCH_DIR to name a private directory.";
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
@@ -28,7 +30,8 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let (name, points) = if choice == "--csv" {
+    let is_csv = choice == "--csv";
+    let (name, points) = if is_csv {
         let path = args.next().ok_or("--csv needs a path")?;
         ("csv", read_points(BufReader::new(File::open(path)?))?)
     } else {
@@ -44,7 +47,8 @@ fn main() -> Result<()> {
         return Err(USAGE.into());
     }
 
-    let dir = ScratchDir::create()?;
+    let parent = scratch_parent(env::var_os(SCRATCH_PARENT_ENV), is_csv && cfg!(not(unix)))?;
+    let dir = ScratchDir::create(&parent)?;
     let snapshot = dir.path.join("workload.shrunk");
     let trials = (0..repeats)
         .map(|_| measure(&points, &snapshot))
@@ -66,6 +70,17 @@ fn positive_arg(arg: Option<OsString>, default: usize, label: &str) -> Result<us
         .and_then(|text| text.parse().ok())
         .filter(|&n| n > 0)
         .ok_or_else(|| format!("{label} must be a positive integer, got {arg:?}").into())
+}
+
+fn scratch_parent(selected: Option<OsString>, required: bool) -> Result<PathBuf> {
+    match selected {
+        Some(path) => Ok(PathBuf::from(path)),
+        None if required => Err(format!(
+            "set {SCRATCH_PARENT_ENV} to an existing private directory before running a CSV workload"
+        )
+        .into()),
+        None => Ok(env::temp_dir()),
+    }
 }
 
 fn read_points(reader: impl BufRead) -> Result<Vec<Point>> {
@@ -104,10 +119,10 @@ struct ScratchDir {
 }
 
 impl ScratchDir {
-    fn create() -> Result<Self> {
+    fn create(parent: &Path) -> Result<Self> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let pid = std::process::id();
-        let parent = env::temp_dir().canonicalize()?;
+        let parent = parent.canonicalize()?;
         let path = parent.join(format!("shrunk-workload-{pid}-{nanos}"));
         #[cfg(unix)]
         {
@@ -146,12 +161,14 @@ impl Drop for ScratchDir {
 
 #[cfg(unix)]
 fn effective_uid() -> Result<u32> {
-    let output = std::process::Command::new("id")
+    let output = std::process::Command::new("/usr/bin/id")
         .arg("-u")
         .output()
-        .map_err(|err| format!("could not run id -u to validate the temporary directory: {err}"))?;
+        .map_err(|err| {
+            format!("could not run /usr/bin/id -u to validate the temporary directory: {err}")
+        })?;
     if !output.status.success() {
-        return Err("id -u failed to report the effective user ID".into());
+        return Err("/usr/bin/id -u failed to report the effective user ID".into());
     }
     Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
 }
@@ -302,12 +319,24 @@ mod tests {
     use super::*;
     use shrunk::BLOCK_RECORD_OVERHEAD;
 
+    #[test]
+    fn scratch_parent_requires_explicit_selection_when_requested() -> Result<()> {
+        let path = PathBuf::from("private-traces");
+        assert!(scratch_parent(None, true).is_err());
+        assert_eq!(
+            scratch_parent(Some(path.clone().into_os_string()), true)?,
+            path
+        );
+        assert_eq!(scratch_parent(None, false)?, env::temp_dir());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn scratch_directory_is_private_and_removed() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = ScratchDir::create()?;
+        let dir = ScratchDir::create(&env::temp_dir())?;
         let path = dir.path.clone();
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o077, 0);
         dir.remove()?;
@@ -317,7 +346,7 @@ mod tests {
 
     #[test]
     fn scratch_cleanup_error_reports_the_path() -> Result<()> {
-        let dir = ScratchDir::create()?;
+        let dir = ScratchDir::create(&env::temp_dir())?;
         let path = dir.path.clone();
         fs::remove_dir(&path)?;
         let error = dir.remove().unwrap_err().to_string();
@@ -330,7 +359,7 @@ mod tests {
     fn scratch_rejects_a_shared_writable_non_sticky_ancestor() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = ScratchDir::create()?;
+        let dir = ScratchDir::create(&env::temp_dir())?;
         let shared = dir.path.join("shared");
         let child = shared.join("child");
         fs::create_dir_all(&child)?;
@@ -345,7 +374,7 @@ mod tests {
 
     #[test]
     fn deterministic_workloads_roundtrip_partial_blocks() -> Result<()> {
-        let dir = ScratchDir::create()?;
+        let dir = ScratchDir::create(&env::temp_dir())?;
         let snapshot = dir.path.join("test.shrunk");
         let count = DEFAULT_BLOCK_POINTS + 57;
         for name in workloads::NAMES {

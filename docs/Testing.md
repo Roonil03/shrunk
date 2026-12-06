@@ -212,7 +212,7 @@ values. A `timestamp,value` header is optional. This command runs the licensed
   trap 'rm -rf -- "$dir"' EXIT
   printf 'Workload files: %s\n' "$dir" >&2
   gzip -dc tests/fixtures/beijing-pm25-2010.csv.gz > "$dir/air.csv"
-  TMPDIR="$dir" target/release/examples/workload_lab --csv "$dir/air.csv" 5
+  SHRUNK_WORKLOAD_SCRATCH_DIR="$dir" target/release/examples/workload_lab --csv "$dir/air.csv" 5
 )
 ```
 
@@ -220,10 +220,17 @@ For private traces, use a temporary directory accessible only to your account.
 The command above puts the extracted CSV and scratch snapshots in the printed
 directory. After the process stops, check that directory and remove it if it
 remains. A direct run reports a cleanup failure and the remaining path before
-returning an error. On Unix, the benchmark uses `id -u` to verify that its
+returning an error. On Unix, the benchmark uses `/usr/bin/id -u` to verify that its
 resolved temporary directory and its ancestors are owned by you or root.
 It also accepts the reported filesystem-root owner for `/` and `/tmp` in
-UID-remapped environments. Shared writable ancestors must have the sticky bit.
+UID-remapped environments, assuming those paths are controlled by the host
+administrator. Shared writable ancestors must have the sticky bit.
+
+Set `SHRUNK_WORKLOAD_SCRATCH_DIR` to choose an existing directory for scratch
+files. On non-Unix platforms this is required for CSV runs. Before running a
+private trace on those platforms, verify that the directory's permissions and
+inherited permissions restrict access to your account. The benchmark relies
+on those permissions to protect the scratch snapshots.
 
 The CSV report gives the full logical file length and bytes per point, including
 the block headers, checksums, and database and series metadata. It also reports
