@@ -10,6 +10,8 @@ function extract({ sync, ...options }, files) {
   const input = new PassThrough();
   const extraction = tar.extract({ ...options, input }, files);
   const output = new Writable({
+    // node-pre-gyp treats close and error as alternative completion events.
+    emitClose: false,
     write(chunk, encoding, callback) {
       input.write(chunk, encoding, callback);
     },
@@ -20,6 +22,7 @@ function extract({ sync, ...options }, files) {
     destroy(error, callback) {
       input.destroy();
       callback(error);
+      if (!error) process.nextTick(() => output.emit('close'));
     },
   });
   extraction.catch(error => output.destroy(error));

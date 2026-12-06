@@ -5,8 +5,9 @@ const { createReadStream, readFileSync } = require('node:fs');
 const { link, mkdir, mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { pipeline } = require('node:stream/promises');
+const { finished, pipeline } = require('node:stream/promises');
 const test = require('node:test');
+const { setImmediate } = require('node:timers/promises');
 const { createGunzip } = require('node:zlib');
 const tar = require('./index.cjs');
 
@@ -57,4 +58,33 @@ test('preserves the archive calls used by the optional Vercel CLI dependencies',
     pipeline(createReadStream(join(root, 'missing.tgz')), tar.extract({ cwd: streamed })),
     { code: 'ENOENT' },
   );
+
+  await t.test('notifies node-pre-gyp once after streaming success or failure', { timeout: 5000 }, async () => {
+    const missing = join(root, 'missing-directory');
+    for (const [destination, expected] of [[observed, 'close'], [missing, 'CwdError']]) {
+      const notifications = [];
+      await new Promise(resolve => {
+        const callback = error => {
+          notifications.push(error?.name ?? 'close');
+          resolve();
+        };
+        createReadStream(gzip).pipe(tar.extract({ cwd: destination }))
+          .on('close', callback)
+          .on('error', callback);
+      });
+      await setImmediate();
+      assert.deepEqual(notifications, [expected]);
+    }
+    assert.equal(await readFile(join(observed, 'package/payload'), 'utf8'), 'archive contents');
+
+    await assert.rejects(
+      pipeline(createReadStream(gzip), tar.extract({ cwd: missing })),
+      { name: 'CwdError' },
+    );
+
+    const output = tar.extract({ cwd: observed });
+    const completion = finished(output);
+    output.destroy();
+    await assert.rejects(completion, { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+  });
 });
