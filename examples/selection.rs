@@ -57,3 +57,29 @@ fn main() {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shrunk::Codec;
+
+    #[test]
+    fn exhaustive_matches_smallest_applicable_payload_on_each_block() {
+        for name in workloads::NAMES {
+            let points = workloads::generate(name, DEFAULT_BLOCK_POINTS + 1);
+            for chunk in points.chunks(DEFAULT_BLOCK_POINTS) {
+                let expected = Codec::ALL
+                    .into_iter()
+                    .filter_map(|codec| codec.encode(chunk))
+                    .map(|bytes| bytes.len())
+                    .min()
+                    .unwrap();
+                let block = Block::build_exhaustive(chunk);
+                assert_eq!(block.payload.len(), expected);
+                let payload = block.payload.bytes().unwrap();
+                assert_eq!(block.codec.decode(&payload, chunk.len()).unwrap(), chunk);
+                assert!(expected <= Block::build(chunk).payload.len());
+            }
+        }
+    }
+}
