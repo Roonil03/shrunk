@@ -1,0 +1,60 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createReadStream, readFileSync } = require('node:fs');
+const { link, mkdir, mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { pipeline } = require('node:stream/promises');
+const test = require('node:test');
+const { createGunzip } = require('node:zlib');
+const tar = require('./index.cjs');
+
+test('preserves the archive calls used by the optional Vercel CLI dependencies', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'shrunk-tar-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const gzip = join(root, 'package.tgz');
+  const source = join(root, 'package');
+  const streamed = join(root, 'streamed');
+  const observed = join(root, 'observed');
+  const synced = join(root, 'synced');
+  const filtered = join(root, 'filtered');
+  await Promise.all([source, streamed, observed, synced, filtered].map(dir => mkdir(dir)));
+  await writeFile(join(source, 'payload'), 'archive contents');
+  await link(join(source, 'payload'), join(source, 'linked'));
+
+  await new Promise((resolve, reject) => {
+    tar.create({ cwd: root, file: gzip, gzip: true }, ['package/payload', 'package/linked'], error => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+
+  await pipeline(createReadStream(gzip), createGunzip(), tar.extract({ C: streamed, strip: 1 }));
+  assert.equal(await readFile(join(streamed, 'payload'), 'utf8'), 'archive contents');
+
+  const entries = [];
+  await pipeline(createReadStream(gzip), tar.extract({ cwd: observed, strip: 1, onentry: entry => entries.push(entry.path) }));
+  assert.equal(entries.length, 2);
+  assert.equal(await readFile(join(observed, 'linked'), 'utf8'), 'archive contents');
+
+  tar.extract({ file: gzip, cwd: synced, sync: true });
+  assert.equal(readFileSync(join(synced, 'package/payload'), 'utf8'), 'archive contents');
+
+  await tar.extract({
+    file: gzip,
+    cwd: filtered,
+    strict: true,
+    filter(_path, entry) {
+      entry.path = entry.path.replace(/^package\//, 'prefixed/');
+      if (entry.type === 'Link') entry.linkpath = entry.linkpath.replace(/^package\//, 'prefixed/');
+      return true;
+    },
+  });
+  assert.equal(await readFile(join(filtered, 'prefixed/linked'), 'utf8'), 'archive contents');
+
+  await assert.rejects(
+    pipeline(createReadStream(join(root, 'missing.tgz')), tar.extract({ cwd: streamed })),
+    { code: 'ENOENT' },
+  );
+});
