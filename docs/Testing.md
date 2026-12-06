@@ -174,6 +174,65 @@ Timings vary by a few percent between runs; record the command and the hardware
 when you publish results. Measured results and the research verdicts behind
 each codec are in [COMPRESSION.md](COMPRESSION.md).
 
+### Snapshot workload lab
+
+The release example measures a fresh, single-series snapshot for each workload.
+Build it once and run each workload in its own process to measure peak RSS per
+workload.
+
+```sh
+cargo build --release --locked --example workload_lab
+for workload in decimal counter irregular oscillating noise; do
+  TMPDIR=/tmp target/release/examples/workload_lab "$workload" 1000000 5
+done
+```
+
+| Workload | Values | Timestamp spacing |
+|---|---|---|
+| `decimal` | Slowly varying temperature with two decimal places and small changes in the last digit | 1 second |
+| `counter` | Consecutive even integers | 1 second |
+| `irregular` | Same values as `decimal` | Seeded 750–1,250 ms gaps, plus 30 seconds every 47 gaps |
+| `oscillating` | Alternating signs with a slowly varying sinusoidal amplitude | 1 second |
+| `noise` | Seeded pseudo-random values from 0 to 100 | 1 second |
+
+The synthetic generators live in [examples/support/workloads.rs](../examples/support/workloads.rs)
+and [src/gen.rs](../src/gen.rs) under the project's GPL-3.0-or-later license.
+Their start timestamp is 1,700,000,000,000 ms. The irregular gaps and noise
+use fixed seeds. The oscillating workload uses the platform's sine function.
+
+Use `--csv` for a real trace. The example accepts unquoted `timestamp,value`
+records with strictly increasing integer millisecond timestamps and `f64`
+values. A `timestamp,value` header is optional. To run the licensed Beijing
+PM2.5 fixture described below:
+
+```sh
+(
+  set -eu
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  gzip -dc tests/fixtures/beijing-pm25-2010.csv.gz > "$dir/air.csv"
+  TMPDIR=/tmp target/release/examples/workload_lab --csv "$dir/air.csv" 5
+)
+```
+
+The CSV report gives the full logical file length and bytes per point, including
+the block headers, checksums, and database and series metadata. It also reports
+payload, block overhead, and file overhead in bytes. `encode_ns_per_point`
+includes `Db::write_many` in batches of 65,536 and the final `Db::flush`.
+`decode_ns_per_point` measures a full-range `Db::query` against the reopened
+file, including payload reads, decoding, and result allocation. The timed
+range query uses the middle 1% of samples (rounded down, minimum one), with
+inclusive timestamp bounds. The report includes the number of blocks that
+range decoded. Both query results are checked bit for bit after timing.
+
+Time columns are medians across fresh builds. Save latency includes the file
+and directory syncs. Open latency includes snapshot validation, which warms
+the page cache before the full scan and range query. The peak RSS is read from
+Linux's `VmHWM` for the whole process, including input and query result vectors,
+and is reported as `NA` if unavailable. Change `TMPDIR` to measure on a different
+filesystem and record the hardware, operating system, Rust version, release
+profile, and commands when sharing timings.
+
 ## Real sensor benchmark
 
 The fixture contains all 8,091 available hourly PM2.5 readings (µg/m³) from the
