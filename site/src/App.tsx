@@ -1,947 +1,268 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowRight, ArrowUpRight, Pause, Play } from "lucide-react";
-import { GooeyNav } from "@/components/ui/gooey-nav";
-import { AnimatedCounter } from "@/components/ui/animated-counter";
-import { CodeBlock } from "@/components/ui/code-block";
-import { Faq, type FaqItem } from "@/components/ui/faq";
-import { ScrollProgress } from "@/components/ui/scroll-progress";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatedCounter, CodeBlock, Faq, GooeyNav, ScrollProgress, Section, StepPlayer } from "@/components/rare-ui";
 import LiveDemo from "@/components/live-demo";
-import { BlockWalkthrough } from "@/components/block-walkthrough";
 
-const NAV_SECTIONS = [
-  { id: "live", label: "Live", href: "#live" },
-  { id: "pipeline", label: "Pipeline", href: "#pipeline" },
-  { id: "headers", label: "Headers", href: "#headers" },
-  { id: "codecs", label: "Codecs", href: "#codecs" },
-  { id: "build", label: "Start", href: "#build" },
-  { id: "faq", label: "FAQ", href: "#faq" },
+const NAV = [
+  { id: "live", label: "Live" }, { id: "pipeline", label: "Pipeline" }, { id: "headers", label: "Headers" },
+  { id: "codecs", label: "Codecs" }, { id: "build", label: "Start" }, { id: "faq", label: "FAQ" },
 ];
-
-const SERIES_SAMPLES = [
-  {
-    key: "cpu.load",
-    block: "series/cpu.load, block 42",
-    codec: "gorilla-rle",
-    tMin: "14:00:00",
-    tMax: "14:17:03",
-    count: 1024,
-    vMin: "0.31",
-    vMax: "0.89",
-    sum: "592.4",
-    rawLabel: "3.1 MiB",
-    storedLabel: "1.3 MiB",
-    storedPct: 43.5,
-    ratio: 2.3,
-    note: "Noisy floating-point load readings across 200,000 points.",
-  },
-  {
-    key: "requests.total",
-    block: "series/requests.total, block 87",
-    codec: "predictor",
-    tMin: "14:00:00",
-    tMax: "14:17:03",
-    count: 1024,
-    vMin: "140,210",
-    vMax: "141,233",
-    sum: "144.1M",
-    rawLabel: "3.1 MiB",
-    storedLabel: "64.2 KiB",
-    storedPct: 2.1,
-    ratio: 48.7,
-    note: "Monotonic counter with steady deltas across 200,000 points.",
-  },
-  {
-    key: "setpoint",
-    block: "series/thermostat.setpoint, block 19",
-    codec: "rle",
-    tMin: "14:00:00",
-    tMax: "14:17:03",
-    count: 1024,
-    vMin: "21.0",
-    vMax: "21.5",
-    sum: "21,632.0",
-    rawLabel: "3.1 MiB",
-    storedLabel: "14.7 KiB",
-    storedPct: 0.6,
-    ratio: 212.0,
-    note: "Flat thermostat setpoint runs across 200,000 points.",
-  },
+const SERIES = [
+  { key: "cpu.load", block: "series/cpu.load, block 42", codec: "gorilla-rle", range: "0.31 .. 0.89", sum: "592.4", stored: "1.3 MiB", pct: 43.5, ratio: 2.3, note: "Noisy floating-point load readings across 200,000 points." },
+  { key: "requests.total", block: "series/requests.total, block 87", codec: "predictor", range: "140,210 .. 141,233", sum: "144.1M", stored: "64.2 KiB", pct: 2.5, ratio: 48.7, note: "Monotonic counter with steady deltas across 200,000 points." },
+  { key: "setpoint", block: "series/thermostat.setpoint, block 19", codec: "rle", range: "21.0 .. 21.5", sum: "21,632.0", stored: "14.7 KiB", pct: 2.5, ratio: 212.0, note: "Flat thermostat setpoint runs across 200,000 points." },
 ] as const;
-
-const HEADER_FIELDS = [
-  {
-    key: "t_min, t_max",
-    desc: "First and last 64-bit timestamp in the block",
-    bytes: 16,
-    tone: "#3EE6B5",
-  },
-  {
-    key: "v_min, v_max",
-    desc: "Lowest and highest value, ignored if NaN (missing or invalid numbers) is present",
-    bytes: 16,
-    tone: "#2AB592",
-  },
-  {
-    key: "sum",
-    desc: "Sum of all finite values for header-only averages",
-    bytes: 8,
-    tone: "#218C73",
-  },
-  {
-    key: "crc32 x 2",
-    desc: "Two CRC-32 checksums (codes that catch corruption) for header and payload",
-    bytes: 8,
-    tone: "#4FA3E3",
-  },
-  {
-    key: "count",
-    desc: "Number of readings stored in the block",
-    bytes: 4,
-    tone: "#7C8FA6",
-  },
-  {
-    key: "payload_len",
-    desc: "Byte length of the compressed payload that follows",
-    bytes: 4,
-    tone: "#5D6F85",
-  },
-  {
-    key: "codec, flags",
-    desc: "Codec ID, valid-sum flag, and NaN flag",
-    bytes: 2,
-    tone: "#47576B",
-  },
+const STEPS = [
+  { label: "Buffer 1,024 readings", title: "Buffer 1,024 readings into an active block", body: "Incoming timestamp-value pairs append to a crash-safe write-ahead log (WAL) and fill an in-memory block of 1,024 readings (16,384 raw bytes).", metric: "Buffered readings", val: 1024, suffix: " pts", foot: "16,384 raw bytes before compression" },
+  { label: "Race seven codecs", title: "Test applicable codecs and keep the smallest output", body: "When a block reaches 1,024 readings, shrunk tries each codec that fits the signal: Delta, RLE, Gorilla, Gorilla-RLE, Predictor, or Raw fallback.", metric: "Winning payload", val: 2418, suffix: " B", foot: "6.77x smaller than 16,384 raw bytes" },
+  { label: "Seal 58-byte header", title: "Seal the immutable block beside a 58-byte header", body: "shrunk writes min/max timestamps, min/max values, reading count, finite sum, codec ID, and two CRC-32 checksums into a fixed 58-byte header.", metric: "Header overhead", val: 58, suffix: " B", foot: "0.45 bits per reading, checksums included" },
+  { label: "Skip 194 of 196 blocks", title: "Prune blocks from headers before decompressing", body: "A 300-second query binary-searches block headers and decodes only the 2 overlapping blocks. Full-series averages decode 0 blocks by reading header sums and counts.", metric: "Blocks skipped", val: 194, suffix: " / 196", foot: "Only 2 blocks decoded for a 300s window" },
 ] as const;
-
-const CODEC_ROWS = [
-  {
-    series: "cpu.load",
-    codec: "gorilla-rle, predictor",
-    points: "200,000",
-    stored: "1.3 MiB",
-    ratio: "2.3x",
-    barPct: 12,
-  },
-  {
-    series: "requests.total",
-    codec: "predictor",
-    points: "200,000",
-    stored: "64.2 KiB",
-    ratio: "48.7x",
-    barPct: 54,
-  },
-  {
-    series: "thermostat.setpoint",
-    codec: "rle",
-    points: "200,000",
-    stored: "14.7 KiB",
-    ratio: "212.0x",
-    barPct: 100,
-  },
+const CODEC_RACE = [["raw", 16384, 100], ["delta", 6420, 39.2], ["gorilla", 3112, 19.0], ["gorilla-rle", 2418, 14.8]] as const;
+const BLOCKS = Array.from({ length: 196 }, (_, i) => i);
+const HEADERS = [
+  ["t_min, t_max", "First and last 64-bit timestamp in the block", 16, "#3EE6B5"],
+  ["v_min, v_max", "Lowest and highest value, ignored if NaN (missing or invalid numbers) is present", 16, "#2AB592"],
+  ["sum", "Sum of all finite values for header-only averages", 8, "#218C73"],
+  ["crc32 x 2", "Two CRC-32 checksums (codes that catch corruption) for header and payload", 8, "#4FA3E3"],
+  ["count", "Number of readings stored in the block", 4, "#7C8FA6"],
+  ["payload_len", "Byte length of the compressed payload that follows", 4, "#5D6F85"],
+  ["codec, flags", "Codec ID, valid-sum flag, and NaN flag", 2, "#47576B"],
 ] as const;
-
+const CODECS = [["cpu.load", "gorilla-rle, predictor", "200,000", "1.3 MiB", "2.3x"], ["requests.total", "predictor", "200,000", "64.2 KiB", "48.7x"], ["thermostat.setpoint", "rle", "200,000", "14.7 KiB", "212.0x"]] as const;
 const CODE_TABS = [
-  {
-    label: "CLI demo",
-    filename: "shell",
-    language: "bash",
-    highlightLines: [4, 7],
-    code: `git clone https://github.com/shrunk-db/shrunk.git
-cd shrunk
-cargo build --release
-./target/release/shrunk demo
-
-# Output on release build:
-# seeded 3 series x 200000 points in 76 ms; file 1.4 MiB (6.5x smaller)
-# blocks: 196 total, 2 visited, 2 decoded, 194 skipped`,
-  },
-  {
-    label: "Rust library",
-    filename: "src/main.rs",
-    language: "rust",
-    highlightLines: [5, 11],
-    code: `use shrunk::{Agg, Db, Point};
-
-fn main() -> shrunk::Result<()> {
-    let mut db = Db::open("./metrics.shrunk")?;
-    db.append("cpu.load", &[Point::new(1_735_905_600_000, 0.42)])?;
-    db.flush()?;
-
-    // Answered straight from 58-byte block headers when blocks are full:
-    let stats = db.aggregate("cpu.load", 0, i64::MAX, Agg::Avg)?;
-    println!("avg = {:?}", stats);
-    Ok(())
-}`,
-  },
-  {
-    label: "HTTP service",
-    filename: "service.sh",
-    language: "bash",
-    highlightLines: [1, 5],
-    code: `docker build -t shrunk-server .
-docker run --rm -p 8080:8080 -v "$PWD/data:/data" shrunk-server
-
-# Write and query over HTTP:
-curl -sS http://127.0.0.1:8080/healthz`,
-  },
-] as const;
-
-const FAQ_ITEMS: FaqItem[] = [
-  {
-    id: "why-1024",
-    question: "Why seal blocks every 1,024 readings?",
-    answer:
-      "1,024 readings (16 KiB raw) is large enough for Gorilla, RLE, and predictor codecs to find tight patterns, yet small enough that a narrow time query only unpacks one or two blocks. At 58 bytes per block, header overhead stays at 0.45 bits per reading.",
-  },
-  {
-    id: "crash-safety",
-    question: "What happens if the process crashes before a block seals?",
-    answer:
-      "Every write appends to a write-ahead log (WAL, a crash-recovery journal) before returning. On reopen, shrunk replays valid WAL records, checks CRC-32 checksums on every sealed block, and truncates any torn tail automatically.",
-  },
-  {
-    id: "why-not-gzip",
-    question: "Why not just compress a CSV or JSON file with gzip?",
-    answer:
-      "Gzip treats the whole file as one opaque byte stream, so reading a 5-minute window means decompressing everything before it. shrunk compresses each 1,024-point block independently and indexes every block with a 58-byte summary header.",
-  },
-  {
-    id: "nan-handling",
-    question: "How does shrunk handle NaN or invalid readings?",
-    answer:
-      "Each 58-byte header carries explicit flags for valid sums and NaN presence. If a block contains NaN, shrunk disables min/max pruning on that block and falls back to exact per-point evaluation so queries never return wrong bounds.",
-  },
-  {
-    id: "server-mode",
-    question: "Is shrunk only an embedded library, or can I run it as a service?",
-    answer:
-      "Both. The core crate compiles into a zero-dependency Rust library and CLI binary. The repository also includes shrunk-server, an optional HTTP service and Docker image built on the same single-file storage engine.",
-  },
+  { label: "CLI demo", file: "shell", lang: "bash", hl: [4, 7], code: "git clone https://github.com/shrunk-db/shrunk.git\ncd shrunk\ncargo build --release\n./target/release/shrunk demo\n\n# Output on release build:\n# seeded 3 series x 200000 points in 76 ms; file 1.4 MiB (6.5x smaller)\n# blocks: 196 total, 2 visited, 2 decoded, 194 skipped" },
+  { label: "Rust library", file: "src/main.rs", lang: "rust", hl: [5, 9], code: 'use shrunk::{Agg, Db, Point};\n\nfn main() -> shrunk::Result<()> {\n    let mut db = Db::open("./metrics.shrunk")?;\n    db.append("cpu.load", &[Point::new(1_735_905_600_000, 0.42)])?;\n    db.flush()?;\n\n    // Answered from 58-byte block headers when blocks are full:\n    let avg = db.aggregate("cpu.load", 0, i64::MAX, Agg::Avg)?;\n    println!("avg = {avg:?}");\n    Ok(())\n}' },
+  { label: "HTTP service", file: "service.sh", lang: "bash", hl: [1, 5], code: 'docker build -t shrunk-server .\ndocker run --rm -p 8080:8080 -v "$PWD/data:/data" shrunk-server\n\n# Check service health:\ncurl -sS http://127.0.0.1:8080/healthz' },
 ];
+const FAQ_ITEMS = [
+  { id: "why-1024", q: "Why seal blocks every 1,024 readings?", a: "1,024 readings (16 KiB raw) is large enough for Gorilla, RLE, and predictor codecs to find tight patterns, yet small enough that a narrow time query only unpacks one or two blocks. At 58 bytes per block, header overhead stays at 0.45 bits per reading." },
+  { id: "crash", q: "What happens if the process crashes before a block seals?", a: "Every write appends to a write-ahead log (WAL, a crash-recovery journal) before returning. On reopen, shrunk replays valid WAL records, checks CRC-32 checksums on every sealed block, and truncates any torn tail automatically." },
+  { id: "gzip", q: "Why not just compress a CSV or JSON file with gzip?", a: "Gzip treats the whole file as one opaque byte stream, so reading a 5-minute window means decompressing everything before it. shrunk compresses each 1,024-point block independently and indexes every block with a 58-byte summary header." },
+  { id: "nan", q: "How does shrunk handle NaN or invalid readings?", a: "Each 58-byte header carries explicit flags for valid sums and NaN presence. If a block contains NaN, shrunk disables min/max pruning on that block and falls back to exact per-point evaluation so queries never return wrong bounds." },
+  { id: "server", q: "Is shrunk only an embedded library, or can I run it as a service?", a: "Both. The core crate compiles into a zero-dependency Rust library and CLI binary. The repository also includes shrunk-server, an optional HTTP service and Docker image built on the same single-file storage engine." },
+];
+const DOC_LINKS = [["Install guide", "https://github.com/shrunk-db/shrunk/blob/main/docs/Install.md"], ["Architecture", "https://github.com/shrunk-db/shrunk/blob/main/docs/Architecture.md"], ["Source on GitHub", "https://github.com/shrunk-db/shrunk"]] as const;
 
 export default function App() {
   const [activeNav, setActiveNav] = useState(0);
   const [scrolled, setScrolled] = useState(false);
   const [sunPlaying, setSunPlaying] = useState(false);
-  const [heroSeriesIdx, setHeroSeriesIdx] = useState(0);
-  const [activeFieldIdx, setActiveFieldIdx] = useState<number | null>(0);
-  const [codeTabIdx, setCodeTabIdx] = useState(0);
   const [compactNav, setCompactNav] = useState(false);
+  const [seriesIdx, setSeriesIdx] = useState(0);
+  const [step, setStep] = useState(3);
+  const [playing, setPlaying] = useState(false);
+  const [queryMode, setQueryMode] = useState<"window" | "avg">("window");
+  const [fieldIdx, setFieldIdx] = useState(0);
+  const [codeIdx, setCodeIdx] = useState(0);
   const sunRef = useRef<HTMLVideoElement>(null);
-
-  useEffect(() => {
-    const mq = window.matchMedia("(max-width: 639px)");
-    const sync = () => setCompactNav(mq.matches);
-    sync();
-    mq.addEventListener("change", sync);
-    return () => mq.removeEventListener("change", sync);
-  }, []);
+  const reduced = useReducedMotion();
 
   useEffect(() => {
     const sun = sunRef.current;
-    if (sun) {
-      sun.muted = true;
-      void sun.play().catch(() => {});
-    }
-  }, []);
-
-  useEffect(() => {
-    const ids = NAV_SECTIONS.map((item) => item.id);
-    const update = () => {
+    if (sun) { sun.muted = true; void sun.play().catch(() => {}); }
+    const mq = window.matchMedia("(max-width: 639px)");
+    const syncMq = () => setCompactNav(mq.matches);
+    syncMq(); mq.addEventListener("change", syncMq);
+    let raf = 0;
+    const sync = () => {
       setScrolled(window.scrollY > 32);
       let next = 0;
-      for (let i = 0; i < ids.length; i++) {
-        const el = document.getElementById(ids[i]);
-        if (el && el.getBoundingClientRect().top <= 120) next = i;
-      }
-      const atBottom =
-        window.innerHeight + window.scrollY >=
-        document.documentElement.scrollHeight - 4;
-      if (atBottom) next = ids.length - 1;
+      NAV.forEach((s, i) => { const top = document.getElementById(s.id)?.getBoundingClientRect().top; if (top !== undefined && top <= 120) next = i; });
+      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) next = NAV.length - 1;
       setActiveNav(next);
     };
-    update();
-    let raf = 0;
-    const onScroll = () => {
-      if (raf) return;
-      raf = window.requestAnimationFrame(() => {
-        raf = 0;
-        update();
-      });
-    };
-    window.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("resize", onScroll);
-    return () => {
-      window.removeEventListener("scroll", onScroll);
-      window.removeEventListener("resize", onScroll);
-      if (raf) window.cancelAnimationFrame(raf);
-    };
+    sync();
+    const onScroll = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; sync(); }); };
+    window.addEventListener("scroll", onScroll, { passive: true }); window.addEventListener("resize", onScroll);
+    return () => { mq.removeEventListener("change", syncMq); window.removeEventListener("scroll", onScroll); window.removeEventListener("resize", onScroll); cancelAnimationFrame(raf); };
   }, []);
 
-  const heroSeries = SERIES_SAMPLES[heroSeriesIdx];
-  const activeCode = CODE_TABS[codeTabIdx];
+  const series = SERIES[seriesIdx], curStep = STEPS[step], codeTab = CODE_TABS[codeIdx];
 
   return (
     <div className="min-h-screen bg-[#06080B] text-[#F4F7FA]">
-      {/* Top navigation bar with Rare UI GooeyNav */}
-      <header
-        className={`fixed inset-x-0 top-0 z-50 border-b transition-[background-color,border-color,backdrop-filter] duration-200 ${
-          scrolled
-            ? "border-white/[0.09] bg-[#06080B]/84 backdrop-blur-xl"
-            : "border-white/[0.06] bg-[#06080B]/35 backdrop-blur-md"
-        }`}
-      >
-        <div className="mx-auto flex h-[68px] max-w-[1140px] items-center justify-between gap-3 px-4 sm:px-6">
-          <a
-            href="/"
-            aria-label="shrunk home"
-            className="inline-flex shrink-0 items-center gap-2.5 text-[#F4F7FA] no-underline"
-          >
-            <img src="/logo.svg" alt="" width={26} height={26} />
-            <span className="hidden font-display text-[19px] font-semibold tracking-[-0.02em] sm:inline">
-              shrunk
-            </span>
-          </a>
-
-          <div className="min-w-0 flex-1 flex justify-end sm:justify-center">
-            <GooeyNav
-              aria-label="Primary"
-              size={compactNav ? "xs" : "sm"}
-              items={NAV_SECTIONS.map(({ label, href }) => ({ label, href }))}
-              value={activeNav}
-              onChange={setActiveNav}
-              activeColor="#3EE6B5"
-              activeLabelColor="#041410"
-              className="no-scrollbar"
-            />
-          </div>
-
-          <a
-            href="https://github.com/shrunk-db/shrunk"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="hidden shrink-0 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-3 py-1.5 text-[13px] font-medium text-[#E8EEF4] transition-colors hover:border-[#3EE6B5]/40 hover:text-white md:inline-flex"
-          >
-            GitHub
-            <ArrowUpRight className="size-3.5 text-[#8E9BA9]" aria-hidden="true" />
-          </a>
+      <header className={`fixed inset-x-0 top-0 z-50 border-b transition-[background-color,border-color,backdrop-filter] duration-200 ${scrolled ? "border-white/[0.09] bg-[#06080B]/84 backdrop-blur-xl" : "border-white/[0.06] bg-[#06080B]/35 backdrop-blur-md"}`}>
+        <div className="wrap flex h-[68px] items-center justify-between gap-3">
+          <a href="/" aria-label="shrunk home" className="inline-flex shrink-0 items-center gap-2.5 text-[#F4F7FA] no-underline"><img src="/logo.svg" alt="" width={26} height={26} /><span className="hidden font-display text-[19px] font-semibold tracking-[-0.02em] sm:inline">shrunk</span></a>
+          <div className="flex min-w-0 flex-1 justify-end sm:justify-center"><GooeyNav label="Primary" size={compactNav ? "xs" : "sm"} items={NAV.map((s) => ({ label: s.label, href: `#${s.id}` }))} value={activeNav} onChange={setActiveNav} /></div>
+          <a href="https://github.com/shrunk-db/shrunk" target="_blank" rel="noopener noreferrer" className="hidden shrink-0 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-3 py-1.5 text-[13px] font-medium text-[#E8EEF4] hover:border-[#3EE6B5]/40 hover:text-white md:inline-flex">GitHub <ArrowUpRight className="size-3.5 text-[#8E9BA9]" aria-hidden /></a>
         </div>
       </header>
 
       <main>
-        {/* Hero with NASA SDO AIA 131 Å solar limb video */}
         <section className="relative flex min-h-[760px] flex-col justify-between overflow-hidden pt-[68px]">
-          <video
-            ref={sunRef}
-            className="hero-sun"
-            loop
-            muted
-            playsInline
-            onPlay={() => setSunPlaying(true)}
-            onPause={() => setSunPlaying(false)}
-            preload="auto"
-            poster="/solar-131-poster.jpg"
-            aria-hidden="true"
-            width={1024}
-            height={1024}
-          >
-            <source
-              src="/solar-131-av1.mp4"
-              type='video/mp4; codecs="av01.0.08M.08"'
-            />
-            <source
-              src="/solar-131-hevc.mp4"
-              type='video/mp4; codecs="hvc1"'
-            />
-            <source src="/solar-131-h264.mp4" type="video/mp4" />
+          <video ref={sunRef} className="hero-sun" loop muted playsInline onPlay={() => setSunPlaying(true)} onPause={() => setSunPlaying(false)} preload="auto" poster="/solar-131-poster.jpg" aria-hidden width={1024} height={1024}>
+            <source src="/solar-131-av1.mp4" type='video/mp4; codecs="av01.0.08M.08"' /><source src="/solar-131-hevc.mp4" type='video/mp4; codecs="hvc1"' /><source src="/solar-131-h264.mp4" type="video/mp4" />
           </video>
-          <div className="hero-scrim" aria-hidden="true" />
-
-          <div className="relative z-10 mx-auto grid w-full max-w-[1140px] flex-1 items-center gap-10 px-5 pt-12 pb-12 sm:px-6 lg:grid-cols-12 lg:gap-12 lg:pt-16">
+          <div className="hero-scrim" aria-hidden />
+          <div className="wrap relative z-10 grid w-full flex-1 items-center gap-10 py-12 lg:grid-cols-12 lg:gap-12 lg:pt-16">
             <div className="lg:col-span-7">
-              <p className="mb-4 font-mono text-xs tracking-wide text-[#3EE6B5]">
-                Local Rust time-series engine · single-file storage
-              </p>
-              <h1
-                className="font-display text-4xl leading-[1.04] font-semibold tracking-[-0.035em] text-white sm:text-5xl lg:text-[56px]"
-                style={{ textWrap: "balance" }}
-              >
-                Store <span className="whitespace-nowrap">time-stamped</span>{" "}
-                numbers in compressed blocks
-              </h1>
-              <p className="mt-5 max-w-[52ch] text-[17px] leading-[1.6] text-[#CFD9E3]">
-                shrunk is a local Rust database for time series (numbers
-                recorded with timestamps). It packs readings into blocks of
-                1,024, tests applicable codecs (compression methods) to keep the
-                smallest output, and writes a 58-byte header beside each block
-                so most blocks stay compressed during queries.
-              </p>
-
+              <p className="mb-4 font-mono text-xs tracking-wide text-[#3EE6B5]">Local Rust time-series engine · single-file storage</p>
+              <h1 className="font-display text-4xl leading-[1.04] font-semibold tracking-[-0.035em] text-white sm:text-5xl lg:text-[56px]" style={{ textWrap: "balance" }}>Store <span className="whitespace-nowrap">time-stamped</span> numbers in compressed blocks</h1>
+              <p className="mt-5 max-w-[52ch] text-[17px] leading-[1.6] text-[#CFD9E3]">shrunk is a local Rust database for time series (numbers recorded with timestamps). It packs readings into blocks of 1,024, tests applicable codecs (compression methods) to keep the smallest output, and writes a 58-byte header beside each block so most blocks stay compressed during queries.</p>
               <div className="mt-8 flex flex-wrap items-center gap-3">
-                <a
-                  href="https://github.com/shrunk-db/shrunk"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#3EE6B5] px-5 py-3 text-[15px] font-semibold text-[#041410] transition-colors hover:bg-[#5CF0C5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3EE6B5] focus-visible:ring-offset-2 focus-visible:ring-offset-[#06080B]"
-                >
-                  View source on GitHub
-                  <ArrowRight className="size-4" aria-hidden="true" />
-                </a>
-                <a
-                  href="#live"
-                  className="inline-flex items-center gap-2 rounded-lg border border-white/18 bg-[#0A1016]/65 px-5 py-3 text-[15px] font-medium text-[#EEF3F8] backdrop-blur-md transition-colors hover:border-white/35 hover:bg-[#101822]/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3EE6B5]"
-                >
-                  See live NOAA feed
-                  <ArrowDown className="size-4" aria-hidden="true" />
-                </a>
+                <a href="https://github.com/shrunk-db/shrunk" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-lg bg-[#3EE6B5] px-5 py-3 text-[15px] font-semibold text-[#041410] hover:bg-[#5CF0C5]">View source on GitHub <ArrowRight className="size-4" aria-hidden /></a>
+                <a href="#live" className="inline-flex items-center gap-2 rounded-lg border border-white/18 bg-[#0A1016]/65 px-5 py-3 text-[15px] font-medium text-[#EEF3F8] backdrop-blur-md hover:border-white/35">See live NOAA feed <ArrowDown className="size-4" aria-hidden /></a>
               </div>
-
               <div className="mt-8 flex flex-wrap items-center gap-3 font-mono text-[11.5px] text-[#8E9BA9]">
-                <span>NASA / SDO AIA 131 Å, extreme UV</span>
-                <span aria-hidden="true" className="text-white/25">
-                  ·
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const sun = sunRef.current;
-                    if (!sun) return;
-                    if (sun.paused) void sun.play().catch(() => {});
-                    else sun.pause();
-                  }}
-                  className="inline-flex cursor-pointer items-center gap-1.5 text-[#D2DCE6] transition-colors hover:text-[#3EE6B5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3EE6B5]/60"
-                >
-                  {sunPlaying ? (
-                    <>
-                      <Pause className="size-3" aria-hidden="true" />
-                      Pause video
-                    </>
-                  ) : (
-                    <>
-                      <Play className="size-3" aria-hidden="true" />
-                      Play video
-                    </>
-                  )}
+                <span>NASA / SDO AIA 131 Å, extreme UV</span><span aria-hidden className="text-white/25">·</span>
+                <button type="button" onClick={() => { const s = sunRef.current; if (s) s.paused ? void s.play().catch(() => {}) : s.pause(); }} className="inline-flex cursor-pointer items-center gap-1.5 text-[#D2DCE6] hover:text-[#3EE6B5]">
+                  {sunPlaying ? <><Pause className="size-3" aria-hidden /> Pause video</> : <><Play className="size-3" aria-hidden /> Play video</>}
                 </button>
               </div>
             </div>
-
-            {/* Interactive Sealed Block Inspector using Rare UI GooeyNav + AnimatedCounter */}
             <div className="lg:col-span-5">
-              <div className="mb-3 flex items-center justify-between gap-2">
-                <span className="font-mono text-[11px] text-[#8E9BA9]">
-                  Inspect demo series
-                </span>
-                <GooeyNav
-                  aria-label="Inspect demo series"
-                  size="xs"
-                  items={SERIES_SAMPLES.map((s) => s.key)}
-                  value={heroSeriesIdx}
-                  onChange={setHeroSeriesIdx}
-                  activeColor="#3EE6B5"
-                  activeLabelColor="#041410"
-                />
-              </div>
-
-              <aside
-                aria-label="Example sealed block header"
-                className="panel overflow-hidden rounded-2xl backdrop-blur-xl"
-              >
-                <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] bg-white/[0.025] px-5 py-3.5">
-                  <span className="truncate font-mono text-xs text-[#EAF1F7]">
-                    {heroSeries.block}
-                  </span>
-                  <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-xs text-[#3EE6B5]">
-                    <span className="size-1.5 rounded-full bg-[#3EE6B5]" />
-                    Sealed
-                  </span>
-                </div>
-
+              <div className="mb-3 flex items-center justify-between gap-2"><span className="font-mono text-[11px] text-[#8E9BA9]">Inspect demo series</span><GooeyNav label="Inspect demo series" size="xs" items={SERIES.map((s) => s.key)} value={seriesIdx} onChange={setSeriesIdx} /></div>
+              <aside aria-label="Example sealed block header" className="panel overflow-hidden rounded-2xl backdrop-blur-xl">
+                <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] bg-white/[0.025] px-5 py-3.5"><span className="truncate font-mono text-xs text-[#EAF1F7]">{series.block}</span><span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-xs text-[#3EE6B5]"><span className="size-1.5 rounded-full bg-[#3EE6B5]" />Sealed</span></div>
                 <dl className="divide-y divide-dashed divide-white/[0.08] px-5 py-1.5 font-mono text-[12.5px]">
-                  <div className="flex justify-between py-2">
-                    <dt className="text-[#8E9BA9]">t_min .. t_max</dt>
-                    <dd className="text-[#EAF1F7] tabular-nums">
-                      {heroSeries.tMin} .. {heroSeries.tMax}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between py-2">
-                    <dt className="text-[#8E9BA9]">count</dt>
-                    <dd className="text-[#EAF1F7] tabular-nums">
-                      {heroSeries.count.toLocaleString("en-US")}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between py-2">
-                    <dt className="text-[#8E9BA9]">v_min .. v_max</dt>
-                    <dd className="text-[#EAF1F7] tabular-nums">
-                      {heroSeries.vMin} .. {heroSeries.vMax}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between py-2">
-                    <dt className="text-[#8E9BA9]">sum</dt>
-                    <dd className="text-[#EAF1F7] tabular-nums">
-                      {heroSeries.sum}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between py-2">
-                    <dt className="text-[#8E9BA9]">codec</dt>
-                    <dd className="text-[#3EE6B5]">{heroSeries.codec}</dd>
-                  </div>
+                  {[["t_min .. t_max", "14:00:00 .. 14:17:03"], ["count", "1,024"], ["v_min .. v_max", series.range], ["sum", series.sum], ["codec", series.codec]].map(([k, v]) => (
+                    <div key={k} className="flex justify-between py-2"><dt className="text-[#8E9BA9]">{k}</dt><dd className={k === "codec" ? "text-[#3EE6B5]" : "text-[#EAF1F7] tabular-nums"}>{v}</dd></div>
+                  ))}
                 </dl>
-
                 <div className="border-t border-white/[0.08] bg-white/[0.02] px-5 py-4">
-                  <div className="flex items-baseline justify-between">
-                    <span className="text-xs text-[#9BA7B4]">
-                      Compression ratio
-                    </span>
-                    <span className="font-mono text-xl font-medium text-[#3EE6B5]">
-                      <AnimatedCounter
-                        value={heroSeries.ratio}
-                        decimals={1}
-                        suffix="x"
-                      />
-                    </span>
-                  </div>
-                  <div className="mt-3 space-y-2">
-                    <div className="flex justify-between font-mono text-[11px] text-[#8E9BA9]">
-                      <span>Raw {heroSeries.rawLabel}</span>
-                      <span className="text-[#EAF1F7]">
-                        Stored {heroSeries.storedLabel}
-                      </span>
-                    </div>
-                    <div className="h-2 overflow-hidden rounded-full bg-white/[0.09]">
-                      <div
-                        className="h-full rounded-full bg-[#3EE6B5] transition-[width] duration-500 ease-out"
-                        style={{ width: `${Math.max(heroSeries.storedPct, 2.5)}%` }}
-                      />
-                    </div>
-                  </div>
-                  <p className="mt-2.5 text-xs text-[#7F8E9F]">
-                    {heroSeries.note}
-                  </p>
+                  <div className="flex items-baseline justify-between"><span className="text-xs text-[#9BA7B4]">Compression ratio</span><span className="font-mono text-xl font-medium text-[#3EE6B5]"><AnimatedCounter value={series.ratio} decimals={1} suffix="x" /></span></div>
+                  <div className="mt-3 space-y-2"><div className="flex justify-between font-mono text-[11px] text-[#8E9BA9]"><span>Raw 3.1 MiB</span><span className="text-[#EAF1F7]">Stored {series.stored}</span></div><div className="h-2 overflow-hidden rounded-full bg-white/[0.09]"><div className="h-full rounded-full bg-[#3EE6B5] transition-[width] duration-500 ease-out" style={{ width: `${series.pct}%` }} /></div></div>
+                  <p className="mt-2.5 text-xs text-[#7F8E9F]">{series.note}</p>
                 </div>
               </aside>
             </div>
           </div>
-
-          {/* Bottom telemetry metrics ribbon using Rare UI AnimatedCounter */}
           <div className="relative z-10 border-t border-white/[0.08] bg-[#06080B]/75 backdrop-blur-md">
-            <div className="mx-auto grid max-w-[1140px] grid-cols-1 gap-4 px-5 py-5 sm:grid-cols-3 sm:px-6">
-              <div className="flex items-baseline gap-2.5 font-mono text-sm">
-                <AnimatedCounter
-                  value={6.5}
-                  decimals={1}
-                  suffix="x"
-                  className="text-lg font-medium text-[#3EE6B5]"
-                />
-                <span className="text-[#B8C4D0]">
-                  smaller file on <code className="text-[#EAF1F7]">shrunk demo</code>
-                </span>
-              </div>
-              <div className="flex items-baseline gap-2.5 font-mono text-sm">
-                <AnimatedCounter
-                  value={2}
-                  suffix=" / 196"
-                  className="text-lg font-medium text-[#3EE6B5]"
-                />
-                <span className="text-[#B8C4D0]">
-                  blocks decoded on 300s query
-                </span>
-              </div>
-              <div className="flex items-baseline gap-2.5 font-mono text-sm">
-                <AnimatedCounter
-                  value={58}
-                  suffix=" B"
-                  className="text-lg font-medium text-[#3EE6B5]"
-                />
-                <span className="text-[#B8C4D0]">
-                  header per 1,024 readings
-                </span>
-              </div>
+            <div className="wrap grid grid-cols-1 gap-4 py-5 font-mono text-sm sm:grid-cols-3">
+              <div className="flex items-baseline gap-2.5"><AnimatedCounter value={6.5} decimals={1} suffix="x" className="text-lg font-medium text-[#3EE6B5]" /><span className="text-[#B8C4D0]">smaller file on <code className="text-[#EAF1F7]">shrunk demo</code></span></div>
+              <div className="flex items-baseline gap-2.5"><AnimatedCounter value={2} suffix=" / 196" className="text-lg font-medium text-[#3EE6B5]" /><span className="text-[#B8C4D0]">blocks decoded on 300s query</span></div>
+              <div className="flex items-baseline gap-2.5"><AnimatedCounter value={58} suffix=" B" className="text-lg font-medium text-[#3EE6B5]" /><span className="text-[#B8C4D0]">header per 1,024 readings</span></div>
             </div>
           </div>
         </section>
 
-        {/* Section 1: Live NOAA feed */}
         <LiveDemo />
 
-        {/* Section 2: Interactive pipeline walkthrough powered by Rare UI StepPlayer */}
-        <BlockWalkthrough />
-
-        {/* Section 3: 58-byte block header anatomy */}
-        <section
-          id="headers"
-          aria-labelledby="headers-title"
-          className="border-t border-white/[0.08] py-20 sm:py-24"
-        >
-          <div className="mx-auto max-w-[1140px] px-5 sm:px-6">
-            <div className="mb-10 grid gap-5 lg:grid-cols-12 lg:items-end">
-              <div className="lg:col-span-6">
-                <h2
-                  id="headers-title"
-                  className="font-display text-3xl font-semibold tracking-[-0.03em] text-[#F4F7FA] sm:text-4xl"
-                  style={{ textWrap: "balance" }}
-                >
-                  What goes into a 58-byte header
-                </h2>
-              </div>
-              <p className="text-[15.5px] leading-relaxed text-[#9BA7B4] lg:col-span-6">
-                After 1,024 readings, shrunk seals the block and writes a fixed
-                58-byte header beside the compressed payload. Because sealed
-                blocks never change, shrunk reads these fields directly instead
-                of unpacking the payload.
-              </p>
+        <Section id="pipeline" title="How shrunk seals and skips blocks" desc="Step through the write and query path using the player below, or click any stage to inspect what stays on disk."
+          right={<StepPlayer steps={STEPS.map((s) => s.label)} value={step} onValueChange={setStep} playing={playing} onPlayingChange={setPlaying} />}>
+          <div className="grid gap-6 lg:grid-cols-12">
+            <div className="flex flex-col gap-3 lg:col-span-5">
+              {STEPS.map((item, i) => (
+                <button key={item.label} type="button" onClick={() => { setStep(i); setPlaying(false); }} aria-current={i === step ? "step" : undefined}
+                  className={`w-full cursor-pointer rounded-xl border px-4 py-3.5 text-left transition-colors ${i === step ? "border-[#3EE6B5]/40 bg-[#101A21]" : "border-white/[0.07] bg-white/[0.015] hover:border-white/15"}`}>
+                  <div className="flex items-center gap-3"><span className={`font-mono text-xs tabular-nums ${i === step ? "text-[#3EE6B5]" : "text-[#6D7B8A]"}`}>0{i + 1}</span><span className={`text-[15px] font-medium ${i === step ? "text-[#F4F7FA]" : "text-[#A7B4C2]"}`}>{item.label}</span></div>
+                  {i === step && <p className="mt-2 pl-7 text-[14px] leading-relaxed text-[#9BA7B4]">{item.body}</p>}
+                </button>
+              ))}
             </div>
-
-            {/* Proportional visual byte map */}
-            <div className="panel rounded-2xl p-5 sm:p-6">
-              <div className="mb-3 flex items-center justify-between font-mono text-xs text-[#8E9BA9]">
-                <span>Proportional byte layout (click a segment to inspect)</span>
-                <span className="text-[#3EE6B5]">58 B total · 0.45 bits/reading</span>
+            <div className="panel flex flex-col justify-between rounded-2xl p-5 sm:p-6 lg:col-span-7">
+              <div className="flex flex-col gap-3 border-b border-white/[0.08] pb-4 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
+                <div className="min-w-0 flex-1"><p className="font-mono text-xs text-[#3EE6B5]">Stage 0{step + 1} of 04</p><h3 className="mt-1 font-display text-xl font-semibold tracking-[-0.02em] text-[#F4F7FA]">{curStep.title}</h3></div>
+                <div className="shrink-0 sm:text-right"><p className="font-mono text-[11px] text-[#7F8E9F]">{curStep.metric}</p><p className="mt-0.5 font-mono text-2xl font-medium text-[#3EE6B5]"><AnimatedCounter value={step === 3 && queryMode === "avg" ? 196 : curStep.val} suffix={curStep.suffix} /></p></div>
               </div>
-
-              <div className="flex h-10 w-full gap-1 overflow-hidden rounded-lg">
-                {HEADER_FIELDS.map((field, idx) => {
-                  const selected = activeFieldIdx === idx;
-                  return (
-                    <button
-                      key={field.key}
-                      type="button"
-                      onClick={() => setActiveFieldIdx(idx)}
-                      style={{
-                        width: `${(field.bytes / 58) * 100}%`,
-                        backgroundColor: field.tone,
-                      }}
-                      title={`${field.key} (${field.bytes} B)`}
-                      className={`flex cursor-pointer items-center justify-center font-mono text-[11px] font-medium text-[#041410] transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white ${
-                        activeFieldIdx !== null && !selected
-                          ? "opacity-45 hover:opacity-80"
-                          : "opacity-100"
-                      }`}
-                    >
-                      {field.bytes >= 4 ? `${field.bytes}B` : ""}
-                    </button>
-                  );
-                })}
+              <div className="my-6 flex min-h-[216px] flex-col justify-center">
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.div key={step} initial={reduced ? { opacity: 0 } : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={reduced ? { opacity: 0 } : { opacity: 0, y: -8 }} transition={{ duration: 0.2 }}>
+                    {step === 0 && (
+                      <div className="space-y-4">
+                        <div className="flex justify-between font-mono text-xs text-[#8E9BA9]"><span>Active block buffer (1,024 slots)</span><span className="text-[#3EE6B5]">100% full, ready to seal</span></div>
+                        <div className="grid grid-cols-16 gap-1.5">{Array.from({ length: 64 }, (_, i) => <span key={i} className="h-3.5 rounded-[3px] bg-[#3EE6B5]/80" style={{ opacity: 0.35 + ((i % 8) / 10) * 0.65 }} />)}</div>
+                        <div className="flex flex-wrap justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3 font-mono text-xs text-[#9BA7B4]"><span>WAL durability: fsync per batch</span><span className="text-[#EAF1F7]">16 B x 1,024 = 16,384 B raw</span></div>
+                      </div>
+                    )}
+                    {step === 1 && (
+                      <div className="space-y-3.5">
+                        {CODEC_RACE.map(([name, bytes, pct]) => (
+                          <div key={name} className="space-y-1.5">
+                            <div className="flex justify-between font-mono text-xs"><span className={name === "gorilla-rle" ? "font-medium text-[#3EE6B5]" : "text-[#9BA7B4]"}>{name}{name === "gorilla-rle" ? " (selected)" : ""}</span><span className="text-[#D2DCE6] tabular-nums">{bytes.toLocaleString("en-US")} B</span></div>
+                            <div className="h-2.5 overflow-hidden rounded-full bg-white/[0.07]"><motion.div initial={{ width: 0 }} animate={{ width: `${pct}%` }} transition={reduced ? { duration: 0 } : { duration: 0.5 }} className={`h-full rounded-full ${name === "gorilla-rle" ? "bg-[#3EE6B5]" : "bg-white/25"}`} /></div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {step === 2 && (
+                      <div className="grid gap-3 sm:grid-cols-12">
+                        <div className="rounded-xl border border-[#3EE6B5]/40 bg-[#3EE6B5]/[0.08] p-4 sm:col-span-5"><p className="font-mono text-xs text-[#3EE6B5]">58-byte block header</p><dl className="mt-3 space-y-1.5 font-mono text-xs">{[["t_min..t_max", "16 B"], ["v_min..v_max", "16 B"], ["count + sum", "12 B"], ["codec + len + crc", "14 B"]].map(([k, v]) => <div key={k} className="flex justify-between"><dt className="text-[#8E9BA9]">{k}</dt><dd className="text-[#F4F7FA]">{v}</dd></div>)}</dl></div>
+                        <div className="flex flex-col justify-between rounded-xl border border-white/10 bg-white/[0.025] p-4 sm:col-span-7"><div><p className="font-mono text-xs text-[#9BA7B4]">Immutable compressed payload</p><p className="mt-2 text-sm text-[#C7D2DE]">Stored right next to its header and checked by its own CRC-32 checksum. Queries never touch these bytes unless the header overlaps.</p></div><div className="mt-4 flex justify-between border-t border-white/[0.08] pt-3 font-mono text-xs text-[#8E9BA9]"><span>Payload: 2,418 B</span><span className="text-[#3EE6B5]">CRC-32 verified</span></div></div>
+                      </div>
+                    )}
+                    {step === 3 && (
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-xs text-[#9BA7B4]">{queryMode === "window" ? "Query: cpu.load over 300s (2 decoded, 194 skipped)" : "Query: avg(cpu.load) over all 200,000 points (0 decoded)"}</span>
+                          <div className="inline-flex rounded-lg border border-white/10 bg-[#0A0F14] p-0.5 font-mono text-[11px]">
+                            {(["window", "avg"] as const).map((m) => <button key={m} type="button" onClick={() => setQueryMode(m)} className={`cursor-pointer rounded-md px-2.5 py-1 ${queryMode === m ? "bg-[#3EE6B5] font-medium text-[#041410]" : "text-[#8E9BA9] hover:text-white"}`}>{m === "window" ? "300s range" : "full avg()"}</button>)}
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-14 gap-1 sm:grid-cols-28" aria-label="196 sealed blocks map">
+                          {BLOCKS.map((i) => <span key={i} className={`h-2.5 rounded-[2px] transition-colors duration-300 ${queryMode === "window" && (i === 142 || i === 143) ? "bg-[#3EE6B5] shadow-[0_0_10px_rgba(62,230,181,0.6)]" : queryMode === "avg" ? "bg-[#3EE6B5]/35" : "bg-white/[0.1]"}`} />)}
+                        </div>
+                        <div className="flex flex-wrap gap-x-5 gap-y-1.5 font-mono text-[11px] text-[#8E9BA9]">
+                          <span className="inline-flex items-center gap-2"><span className="size-2.5 rounded-[2px] bg-[#3EE6B5]" />{queryMode === "window" ? "2 blocks decoded" : "0 blocks decoded"}</span>
+                          <span className="inline-flex items-center gap-2"><span className={`size-2.5 rounded-[2px] ${queryMode === "avg" ? "bg-[#3EE6B5]/35" : "bg-white/[0.12]"}`} />{queryMode === "window" ? "194 blocks skipped via binary search" : "196 headers summed directly"}</span>
+                        </div>
+                      </div>
+                    )}
+                  </motion.div>
+                </AnimatePresence>
               </div>
+              <div className="flex flex-wrap justify-between gap-2 border-t border-white/[0.08] pt-3.5 font-mono text-xs text-[#7F8E9F]"><span>{step === 3 && queryMode === "avg" ? "196 of 196 blocks answered from header sum + count" : curStep.foot}</span><span>200,000 points = 196 sealed blocks</span></div>
+            </div>
+          </div>
+        </Section>
 
-              <div
-                className="mt-6 divide-y divide-white/[0.07]"
-                role="table"
-                aria-label="Block header fields"
-              >
-                <div
-                  className="grid grid-cols-12 gap-3 pb-2.5 font-mono text-xs text-[#7F8E9F]"
-                  role="row"
-                >
-                  <span className="col-span-4 sm:col-span-3" role="columnheader">
-                    Field
-                  </span>
-                  <span className="col-span-6 sm:col-span-7" role="columnheader">
-                    What it stores
-                  </span>
-                  <span className="col-span-2 text-right" role="columnheader">
-                    Size
-                  </span>
+        <Section id="headers" title="What goes into a 58-byte header" desc="After 1,024 readings, shrunk seals the block and writes a fixed 58-byte header beside the compressed payload. Because sealed blocks never change, shrunk reads these fields directly instead of unpacking the payload.">
+          <div className="panel rounded-2xl p-5 sm:p-6">
+            <div className="mb-3 flex justify-between font-mono text-xs text-[#8E9BA9]"><span>Proportional byte layout (click a segment to inspect)</span><span className="text-[#3EE6B5]">58 B total · 0.45 bits/reading</span></div>
+            <div className="flex h-10 w-full gap-1 overflow-hidden rounded-lg">
+              {HEADERS.map(([key, , bytes, tone], i) => (
+                <button key={key} type="button" onClick={() => setFieldIdx(i)} style={{ width: `${(bytes / 58) * 100}%`, backgroundColor: tone }} title={`${key} (${bytes} B)`}
+                  className={`flex cursor-pointer items-center justify-center font-mono text-[11px] font-medium text-[#041410] transition-opacity ${fieldIdx !== i ? "opacity-45 hover:opacity-80" : "opacity-100"}`}>{bytes >= 4 ? `${bytes}B` : ""}</button>
+              ))}
+            </div>
+            <div className="mt-6 divide-y divide-white/[0.07]" role="table" aria-label="Block header fields">
+              <div className="grid grid-cols-12 gap-3 pb-2.5 font-mono text-xs text-[#7F8E9F]" role="row"><span className="col-span-4 sm:col-span-3" role="columnheader">Field</span><span className="col-span-6 sm:col-span-7" role="columnheader">What it stores</span><span className="col-span-2 text-right" role="columnheader">Size</span></div>
+              {HEADERS.map(([key, desc, bytes, tone], i) => (
+                <div key={key} role="row" onMouseEnter={() => setFieldIdx(i)} onClick={() => setFieldIdx(i)} className={`grid cursor-pointer grid-cols-12 items-baseline gap-3 rounded-lg px-2 py-3 transition-colors ${fieldIdx === i ? "bg-white/[0.04]" : "hover:bg-white/[0.02]"}`}>
+                  <span className="col-span-4 flex items-center gap-2 font-mono text-[13px] text-[#F4F7FA] sm:col-span-3" role="cell"><span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: tone }} />{key}</span>
+                  <span className="col-span-6 text-[14.5px] text-[#9BA7B4] sm:col-span-7" role="cell">{desc}</span>
+                  <span className="col-span-2 text-right font-mono text-xs text-[#D2DCE6] tabular-nums" role="cell">{bytes} B</span>
                 </div>
-                {HEADER_FIELDS.map((field, idx) => {
-                  const selected = activeFieldIdx === idx;
-                  return (
-                    <div
-                      key={field.key}
-                      role="row"
-                      onMouseEnter={() => setActiveFieldIdx(idx)}
-                      onClick={() => setActiveFieldIdx(idx)}
-                      className={`grid cursor-pointer grid-cols-12 items-baseline gap-3 rounded-lg px-2 py-3 transition-colors ${
-                        selected ? "bg-white/[0.04]" : "hover:bg-white/[0.02]"
-                      }`}
-                    >
-                      <span
-                        className="col-span-4 flex items-center gap-2 font-mono text-[13px] text-[#F4F7FA] sm:col-span-3"
-                        role="cell"
-                      >
-                        <span
-                          className="size-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: field.tone }}
-                        />
-                        {field.key}
-                      </span>
-                      <span
-                        className="col-span-6 text-[14.5px] text-[#9BA7B4] sm:col-span-7"
-                        role="cell"
-                      >
-                        {field.desc}
-                      </span>
-                      <span
-                        className="col-span-2 text-right font-mono text-xs text-[#D2DCE6] tabular-nums"
-                        role="cell"
-                      >
-                        {field.bytes} B
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
+              ))}
             </div>
           </div>
-        </section>
+        </Section>
 
-        {/* Section 4: Seven codecs benchmark table */}
-        <section
-          id="codecs"
-          aria-labelledby="codecs-title"
-          className="border-t border-white/[0.08] py-20 sm:py-24"
-        >
-          <div className="mx-auto max-w-[1140px] px-5 sm:px-6">
-            <div className="mb-10 grid gap-5 lg:grid-cols-12 lg:items-end">
-              <div className="lg:col-span-6">
-                <h2
-                  id="codecs-title"
-                  className="font-display text-3xl font-semibold tracking-[-0.03em] text-[#F4F7FA] sm:text-4xl"
-                  style={{ textWrap: "balance" }}
-                >
-                  Choosing the smallest of seven codecs
-                </h2>
-              </div>
-              <p className="text-[15.5px] leading-relaxed text-[#9BA7B4] lg:col-span-6">
-                shrunk evaluates every codec that fits a block and stores the
-                smallest output. Steady counters and flat setpoints shrink far
-                more than noisy floating-point metrics.
-              </p>
-            </div>
+        <Section id="codecs" title="Choosing the smallest of seven codecs" desc="shrunk evaluates every codec that fits a block and stores the smallest output. Steady counters and flat setpoints shrink far more than noisy floating-point metrics.">
+          <div className="panel overflow-hidden rounded-2xl"><div className="overflow-x-auto"><table className="w-full border-collapse text-left">
+            <thead><tr className="border-b border-white/[0.08] bg-white/[0.02] font-mono text-xs text-[#7F8E9F]"><th className="px-5 py-3.5 font-medium">Series</th><th className="hidden px-4 py-3.5 font-medium sm:table-cell">Codec picked</th><th className="hidden px-4 py-3.5 text-right font-medium md:table-cell">Points</th><th className="px-4 py-3.5 text-right font-medium">Stored</th><th className="px-5 py-3.5 text-right font-medium">Ratio</th></tr></thead>
+            <tbody className="divide-y divide-white/[0.07]">
+              {CODECS.map(([s, c, pts, stored, ratio]) => <tr key={s} className="hover:bg-white/[0.02]"><td className="px-5 py-4 font-mono text-sm text-[#F4F7FA]">{s}</td><td className="hidden px-4 py-4 font-mono text-xs text-[#9BA7B4] sm:table-cell">{c}</td><td className="hidden px-4 py-4 text-right font-mono text-xs text-[#9BA7B4] tabular-nums md:table-cell">{pts}</td><td className="px-4 py-4 text-right font-mono text-sm text-[#D6E0EA] tabular-nums">{stored}</td><td className="px-5 py-4 text-right font-mono text-sm font-medium text-[#3EE6B5] tabular-nums">{ratio}</td></tr>)}
+              <tr className="bg-[#3EE6B5]/[0.05]"><td className="px-5 py-4 text-sm font-semibold text-white">Total (9.2 MiB raw)</td><td className="hidden px-4 py-4 text-xs text-[#9BA7B4] sm:table-cell">Best codec per block</td><td className="hidden px-4 py-4 text-right font-mono text-xs text-[#D6E0EA] tabular-nums md:table-cell">600,000</td><td className="px-4 py-4 text-right font-mono text-sm font-semibold text-white tabular-nums">1.4 MiB</td><td className="px-5 py-4 text-right font-mono text-sm font-semibold text-[#3EE6B5] tabular-nums">6.5x</td></tr>
+            </tbody>
+          </table></div></div>
+          <p className="mt-4 text-[13.5px] text-[#7F8E9F]">Measured on generated data with a release build of <code className="font-mono text-[#D2DCE6]">shrunk demo</code>.</p>
+        </Section>
 
-            <div className="panel overflow-hidden rounded-2xl">
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-white/[0.08] bg-white/[0.02] font-mono text-xs text-[#7F8E9F]">
-                      <th scope="col" className="px-5 py-3.5 font-medium">
-                        Series
-                      </th>
-                      <th
-                        scope="col"
-                        className="hidden px-4 py-3.5 font-medium sm:table-cell"
-                      >
-                        Codec picked
-                      </th>
-                      <th
-                        scope="col"
-                        className="hidden px-4 py-3.5 text-right font-medium md:table-cell"
-                      >
-                        Points
-                      </th>
-                      <th
-                        scope="col"
-                        className="px-4 py-3.5 text-right font-medium"
-                      >
-                        Stored
-                      </th>
-                      <th
-                        scope="col"
-                        className="px-5 py-3.5 text-right font-medium"
-                      >
-                        Ratio
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/[0.07]">
-                    {CODEC_ROWS.map((row) => (
-                      <tr
-                        key={row.series}
-                        className="transition-colors hover:bg-white/[0.02]"
-                      >
-                        <td className="px-5 py-4 font-mono text-sm text-[#F4F7FA]">
-                          {row.series}
-                        </td>
-                        <td className="hidden px-4 py-4 font-mono text-xs text-[#9BA7B4] sm:table-cell">
-                          {row.codec}
-                        </td>
-                        <td className="hidden px-4 py-4 text-right font-mono text-xs text-[#9BA7B4] tabular-nums md:table-cell">
-                          {row.points}
-                        </td>
-                        <td className="px-4 py-4 text-right font-mono text-sm text-[#D6E0EA] tabular-nums">
-                          {row.stored}
-                        </td>
-                        <td className="px-5 py-4 text-right font-mono text-sm font-medium text-[#3EE6B5] tabular-nums">
-                          {row.ratio}
-                        </td>
-                      </tr>
-                    ))}
-                    <tr className="bg-[#3EE6B5]/[0.05]">
-                      <td className="px-5 py-4 text-sm font-semibold text-white">
-                        Total (9.2 MiB raw)
-                      </td>
-                      <td className="hidden px-4 py-4 text-xs text-[#9BA7B4] sm:table-cell">
-                        Best codec per block
-                      </td>
-                      <td className="hidden px-4 py-4 text-right font-mono text-xs text-[#D6E0EA] tabular-nums md:table-cell">
-                        600,000
-                      </td>
-                      <td className="px-4 py-4 text-right font-mono text-sm font-semibold text-white tabular-nums">
-                        1.4 MiB
-                      </td>
-                      <td className="px-5 py-4 text-right font-mono text-sm font-semibold text-[#3EE6B5] tabular-nums">
-                        6.5x
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-            <p className="mt-4 text-[13.5px] text-[#7F8E9F]">
-              Measured on generated data with a release build of{" "}
-              <code className="font-mono text-[#D2DCE6]">shrunk demo</code>.
-            </p>
+        <Section id="build" split title="Build and run in seconds" desc="shrunk compiles to a single Rust library and command-line binary with no external runtime dependencies. Run the built-in demo to reproduce every number on this page."
+          extra={<div className="mt-7 flex flex-wrap gap-x-6 gap-y-2.5 text-sm">{DOC_LINKS.map(([l, h]) => <a key={l} href={h} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-[#D6E0EA] underline decoration-white/25 underline-offset-4 hover:text-[#3EE6B5] hover:decoration-[#3EE6B5]">{l} <ArrowUpRight className="size-3.5" aria-hidden /></a>)}</div>}>
+          <div className="space-y-3.5">
+            <GooeyNav label="Quick start examples" size="sm" items={CODE_TABS.map((t) => t.label)} value={codeIdx} onChange={setCodeIdx} />
+            <CodeBlock code={codeTab.code} language={codeTab.lang} filename={codeTab.file} highlightLines={codeTab.hl} />
           </div>
-        </section>
+        </Section>
 
-        {/* Section 5: Build and run with Rare UI GooeyNav + CodeBlock */}
-        <section
-          id="build"
-          aria-labelledby="build-title"
-          className="border-t border-white/[0.08] py-20 sm:py-24"
-        >
-          <div className="mx-auto grid max-w-[1140px] gap-10 px-5 sm:px-6 lg:grid-cols-12 lg:items-start">
-            <div className="lg:col-span-5">
-              <h2
-                id="build-title"
-                className="font-display text-3xl font-semibold tracking-[-0.03em] text-[#F4F7FA] sm:text-4xl"
-                style={{ textWrap: "balance" }}
-              >
-                Build and run in seconds
-              </h2>
-              <p className="mt-4 text-[15.5px] leading-relaxed text-[#9BA7B4]">
-                shrunk compiles to a single Rust library and command-line binary
-                with no external runtime dependencies. Run the built-in demo to
-                reproduce every number on this page.
-              </p>
-
-              <div className="mt-7 flex flex-wrap gap-x-6 gap-y-2.5 text-sm">
-                <a
-                  href="https://github.com/shrunk-db/shrunk/blob/main/docs/Install.md"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-[#D6E0EA] underline decoration-white/25 underline-offset-4 transition-colors hover:text-[#3EE6B5] hover:decoration-[#3EE6B5]"
-                >
-                  Install guide
-                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
-                </a>
-                <a
-                  href="https://github.com/shrunk-db/shrunk/blob/main/docs/Architecture.md"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-[#D6E0EA] underline decoration-white/25 underline-offset-4 transition-colors hover:text-[#3EE6B5] hover:decoration-[#3EE6B5]"
-                >
-                  Architecture
-                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
-                </a>
-                <a
-                  href="https://github.com/shrunk-db/shrunk"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-[#D6E0EA] underline decoration-white/25 underline-offset-4 transition-colors hover:text-[#3EE6B5] hover:decoration-[#3EE6B5]"
-                >
-                  Source on GitHub
-                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
-                </a>
-              </div>
-            </div>
-
-            <div className="space-y-3.5 lg:col-span-7">
-              <GooeyNav
-                aria-label="Quick start examples"
-                size="sm"
-                items={CODE_TABS.map((t) => t.label)}
-                value={codeTabIdx}
-                onChange={setCodeTabIdx}
-                activeColor="#3EE6B5"
-                activeLabelColor="#041410"
-              />
-
-              <CodeBlock
-                code={activeCode.code}
-                language={activeCode.language}
-                filename={activeCode.filename}
-                accent="#3EE6B5"
-                mode="dark"
-                highlightLines={[...activeCode.highlightLines]}
-              />
-            </div>
-          </div>
-        </section>
-
-        {/* Section 6: Interactive FAQ powered by Rare UI Faq */}
-        <section
-          id="faq"
-          aria-labelledby="faq-title"
-          className="border-t border-white/[0.08] py-20 pb-28 sm:py-24 sm:pb-32"
-        >
-          <div className="mx-auto grid max-w-[1140px] gap-10 px-5 sm:px-6 lg:grid-cols-12 lg:items-start">
-            <div className="lg:col-span-5">
-              <h2
-                id="faq-title"
-                className="font-display text-3xl font-semibold tracking-[-0.03em] text-[#F4F7FA] sm:text-4xl"
-                style={{ textWrap: "balance" }}
-              >
-                Common questions
-              </h2>
-              <p className="mt-4 text-[15.5px] leading-relaxed text-[#9BA7B4]">
-                Click any question to read how the storage layout, crash
-                recovery, and query engine behave under real workloads.
-              </p>
-            </div>
-
-            <div className="lg:col-span-7">
-              <Faq
-                items={FAQ_ITEMS}
-                defaultValue="why-1024"
-                accent="#3EE6B5"
-                avatar={<img src="/logo.svg" alt="" width={20} height={20} />}
-              />
-            </div>
-          </div>
-        </section>
+        <Section id="faq" split className="pb-28 sm:pb-32" title="Common questions" desc="Click any question to read how the storage layout, crash recovery, and query engine behave under real workloads.">
+          <Faq items={FAQ_ITEMS} defaultId="why-1024" />
+        </Section>
       </main>
 
       <footer className="border-t border-white/[0.08] bg-[#05070A] py-10 pb-24 text-sm text-[#7F8E9F]">
-        <div className="mx-auto flex max-w-[1140px] flex-wrap items-center justify-between gap-4 px-5 sm:px-6">
-          <div className="flex items-center gap-2.5">
-            <img src="/logo.svg" alt="" width={20} height={20} />
-            <span>shrunk is released under GPL-3.0.</span>
-          </div>
-          <nav aria-label="Footer" className="flex items-center gap-6">
-            <a
-              href="https://github.com/shrunk-db/shrunk"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[#A5B4C3] transition-colors hover:text-white"
-            >
-              GitHub
-            </a>
-            <a
-              href="https://github.com/shrunk-db/shrunk/tree/main/docs"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[#A5B4C3] transition-colors hover:text-white"
-            >
-              Docs
-            </a>
-            <a
-              href="https://github.com/shrunk-db/shrunk/blob/main/LICENSE"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-[#A5B4C3] transition-colors hover:text-white"
-            >
-              License
-            </a>
-          </nav>
+        <div className="wrap flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5"><img src="/logo.svg" alt="" width={20} height={20} /><span>shrunk is released under GPL-3.0.</span></div>
+          <nav aria-label="Footer" className="flex items-center gap-6">{[["GitHub", "https://github.com/shrunk-db/shrunk"], ["Docs", "https://github.com/shrunk-db/shrunk/tree/main/docs"], ["License", "https://github.com/shrunk-db/shrunk/blob/main/LICENSE"]].map(([l, h]) => <a key={l} href={h} target="_blank" rel="noopener noreferrer" className="text-[#A5B4C3] hover:text-white">{l}</a>)}</nav>
         </div>
       </footer>
 
-      {/* Rare UI ScrollProgress floating navigator */}
-      <ScrollProgress
-        sections={NAV_SECTIONS.map(({ id, label }) => ({ id, label }))}
-        className="hidden sm:block"
-      />
+      <ScrollProgress sections={NAV} activeId={NAV[activeNav]?.id ?? NAV[0].id} />
     </div>
   );
 }
