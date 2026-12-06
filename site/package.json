@@ -11,20 +11,25 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "flubber": "^0.4.2",
+    "lucide-react": "^1.88.0",
+    "motion": "^15.0.1",
+    "prism-react-renderer": "^2.4.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
+    "@types/flubber": "^0.4.0",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
     "tailwindcss": "^4.3.5",
+    "tar": "file:./tar-compat",
     "typescript": "^7.0.2",
     "vercel": "68.0.0",
-    "vite": "^8.3.8",
-    "tar": "file:./tar-compat"
+    "vite": "^8.3.8"
   },
   "overrides": {
     "ajv@8.6.3": "8.20.0",
