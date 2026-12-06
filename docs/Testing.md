@@ -202,8 +202,8 @@ use fixed seeds. The oscillating workload uses the platform's sine function.
 
 Use `--csv` for a real trace. The example accepts unquoted `timestamp,value`
 records with strictly increasing integer millisecond timestamps and `f64`
-values. A `timestamp,value` header is optional. To run the licensed Beijing
-PM2.5 fixture described below:
+values. A `timestamp,value` header is optional. This command runs the licensed
+[Beijing PM2.5 fixture](#real-sensor-benchmark).
 
 ```sh
 (
@@ -232,6 +232,33 @@ Linux's `VmHWM` for the whole process, including input and query result vectors,
 and is reported as `NA` if unavailable. Change `TMPDIR` to measure on a different
 filesystem and record the hardware, operating system, Rust version, release
 profile, and commands when sharing timings.
+
+#### Recorded run
+
+Measured on Linux Mint 22.3 (Linux 7.0.0-44, x86_64) with an Intel Core i5-8265U
+(4 cores, 8 logical CPUs), 7.6 GiB RAM, and `/tmp` on an ext4 filesystem on a
+rotational drive. The example at `bf6979c` was built with rustc 1.99.1
+(`58cf8f9c3`) and the repository's release settings (`opt-level=3`, LTO, one
+codegen unit, `panic=abort`). The synthetic runs used the commands above with
+`65536 3` as the final arguments. The Beijing run used all 8,091 readings and
+`3` as the final argument. The benchmark shared the host with durability tests,
+and observed median save latencies ranged from 1.07 to 1.25 s.
+
+| Workload | Points | Snapshot bytes | Bytes/point | Encode ns/point | Decode ns/point | Range µs | Range blocks | Peak RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Decimal | 65,536 | 165,077 | 2.5189 | 74.22 | 25.19 | 37.46 | 2 | 4,940 |
+| Counter | 65,536 | 21,557 | 0.3289 | 98.33 | 31.98 | 43.24 | 2 | 4,756 |
+| Irregular | 65,536 | 328,152 | 5.0072 | 114.71 | 39.76 | 72.43 | 2 | 4,912 |
+| Oscillating | 65,536 | 340,286 | 5.1924 | 125.64 | 31.87 | 51.73 | 2 | 5,096 |
+| Noise | 65,536 | 480,220 | 7.3276 | 90.45 | 32.39 | 52.48 | 2 | 4,912 |
+| Beijing PM2.5 | 8,091 | 11,405 | 1.4096 | 118.95 | 35.59 | 21.56 | 1 | 2,944 |
+
+The synthetic snapshots each contain 64 blocks, with 3,712 bytes of block
+overhead and 35 bytes of file and series metadata. Their range queries return
+655 points. The Beijing snapshot contains 8 blocks, with 464 bytes of block
+overhead and 35 bytes of file and series metadata. Its range query returns 80
+points. The lab names its series `samples` and includes all seven name bytes in
+the file overhead.
 
 ## Real sensor benchmark
 
