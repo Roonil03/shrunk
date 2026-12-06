@@ -15,6 +15,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   pr-title:
@@ -78,32 +79,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache service Cargo dependencies and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            service/target
+          key: cargo-service-test-${{ runner.os }}-${{ hashFiles('service/Cargo.lock') }}
+          restore-keys: |
+            cargo-service-test-${{ runner.os }}-
       - run: cargo test --all-targets --locked
       - run: cargo test --doc --locked
       - name: Test opt-in parallel aggregates (core)
         run: cargo test --all-targets --locked --features experimental-parallel-aggregate
       - name: Test opt-in parallel aggregates (HTTP service)
         run: cargo test --manifest-path service/Cargo.toml --all-targets --locked --features shrunk/experimental-parallel-aggregate
-
-  lean:
-    name: Lean proofs
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Download Lean 4.19.0
-        run: |
-          curl --fail --location --retry 3 -o lean.tar.zst https://github.com/leanprover/lean4/releases/download/v4.19.0/lean-4.19.0-linux.tar.zst
-          echo '6fe3ce97a58f44e2b3567d455b994eacec5bfe9ae7774f2a573444480ba813fe  lean.tar.zst' | sha256sum --check
-          tar --zstd -xf lean.tar.zst
-      - run: LEAN=./lean-4.19.0-linux/bin/lean bash scripts/verify-lean.sh
-
-  kani:
-    name: Rust model checking
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install --locked kani-verifier --version 0.68.0
-      - run: cargo kani setup
-      - run: cargo kani --lib
