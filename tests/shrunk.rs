@@ -1,0 +1,363 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use shrunk::bits::{BitReader, BitWriter};
+use shrunk::gen::{generate, Pattern};
+use shrunk::{Agg, Block, Codec, Db, Error, Point, Predicate, Query, FORMAT_MAGIC, FORMAT_VERSION};
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("shrunk-t-{tag}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn p(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn bits_and_all_codecs_roundtrip_and_reject_corruption() {
+    let mut w = BitWriter::new();
+    w.write_bit(true);
+    w.write_bits(0b1011, 4);
+    w.write_signed(-3, 5);
+    w.write_bits(u64::MAX, 64);
+    let b = w.finish();
+    let mut r = BitReader::new(&b);
+    assert!(r.read_bit());
+    assert_eq!(
+        (r.read_bits(4), r.read_signed(5), r.read_bits(64)),
+        (0b1011, -3, u64::MAX)
+    );
+    assert!(!r.overrun());
+
+    let edge = vec![
+        Point::new(i64::MIN, f64::NAN),
+        Point::new(-1000, -0.0),
+        Point::new(-10, 0.0),
+        Point::new(0, f64::INFINITY),
+        Point::new(10, f64::NEG_INFINITY),
+        Point::new(1000, f64::MAX),
+        Point::new(i64::MAX, f64::MIN_POSITIVE),
+    ];
+    let pats = [
+        Pattern::Cpu,
+        Pattern::Counter,
+        Pattern::Constant,
+        Pattern::Noise,
+        Pattern::Saw,
+        Pattern::Oscillating,
+    ];
+    let mut datasets = vec![edge];
+    datasets.extend(pats.map(|p| generate(p, 1024, 1_700_000_000_000, 1000)));
+    for pts in &datasets {
+        for c in Codec::ALL {
+            if let Some(enc) = c.encode(pts) {
+                assert_eq!(c.decode(&enc, pts.len()).unwrap(), *pts, "{}", c.name());
+            }
+        }
+        assert_eq!(Block::build(pts).decode().unwrap(), *pts);
+    }
+    assert_eq!(
+        Block::build(&generate(Pattern::Constant, 256, 0, 1000)).codec,
+        Codec::Rle
+    );
+
+    let mut bad_rle = vec![2, 0, 2, 1];
+    bad_rle.extend_from_slice(&42.0f64.to_bits().to_le_bytes());
+    bad_rle.extend_from_slice(&[
+        2, 2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1,
+    ]);
+    bad_rle.extend_from_slice(&42.0f64.to_bits().to_le_bytes());
+    assert!(Codec::Rle.decode(&bad_rle, 2).is_err());
+    let mut g = Codec::Gorilla.encode(&[Point::new(1, 1.0)]).unwrap();
+    g.push(0);
+    assert!(Codec::Gorilla.decode(&g, 1).is_err());
+}
+
+#[test]
+fn query_aggregates_predicates_and_fast_blocks() {
+    let mut db = Db::with_block_size(64);
+    let pts = generate(Pattern::Cpu, 2000, 1_000_000, 1000);
+    db.write_many("cpu", &pts).unwrap();
+    assert!(matches!(
+        db.write_many(
+            "cpu",
+            &[Point::new(9_000_000, 1.0), Point::new(9_000_000, 2.0)]
+        ),
+        Err(Error::Duplicate { .. })
+    ));
+    assert!(matches!(
+        db.write("cpu", 1_000_000, 1.0),
+        Err(Error::OutOfOrder { .. })
+    ));
+    assert_eq!(db.point_count(), 2000);
+
+    let q = Query::new("cpu", 1_200_000, 1_500_000)
+        .filter(Predicate::Gt(60.0))
+        .limit(25);
+    let res = db.query(&q).unwrap();
+    let exp: Vec<_> = pts
+        .iter()
+        .copied()
+        .filter(|p| (1_200_000..=1_500_000).contains(&p.ts) && p.value > 60.0)
+        .take(25)
+        .collect();
+    assert_eq!(res.points, exp);
+    assert!(res.stats.blocks_skipped_time > 0);
+
+    for agg in [Agg::Count, Agg::Sum, Agg::Min, Agg::Max, Agg::Avg] {
+        let a = db.aggregate("cpu", i64::MIN, i64::MAX, agg, None).unwrap();
+        assert_eq!((a.stats.fast_blocks, a.stats.blocks_decoded), (31, 0));
+        let want = match agg {
+            Agg::Count => pts.len() as f64,
+            Agg::Sum => pts.iter().map(|p| p.value).sum(),
+            Agg::Min => pts.iter().map(|p| p.value).fold(f64::INFINITY, f64::min),
+            Agg::Max => pts
+                .iter()
+                .map(|p| p.value)
+                .fold(f64::NEG_INFINITY, f64::max),
+            Agg::Avg => pts.iter().map(|p| p.value).sum::<f64>() / pts.len() as f64,
+        };
+        assert!((a.value.unwrap() - want).abs() < 1e-9);
+    }
+
+    let filt = db
+        .aggregate(
+            "cpu",
+            i64::MIN,
+            i64::MAX,
+            Agg::Sum,
+            Some(Predicate::Ge(50.0)),
+        )
+        .unwrap();
+    let naive: f64 = pts
+        .iter()
+        .filter(|p| p.value >= 50.0)
+        .map(|p| p.value)
+        .sum();
+    assert!((filt.value.unwrap() - naive).abs() < 1e-9);
+}
+
+#[test]
+fn snapshots_legacy_v1_v2_and_corruption() {
+    let dir = TempDir::new("snap");
+    let path = dir.p("db.shrunk");
+    let mut db = Db::with_block_size(32);
+    let pts = vec![
+        Point::new(-10, f64::NAN),
+        Point::new(-5, -0.0),
+        Point::new(0, 0.0),
+        Point::new(5, f64::INFINITY),
+        Point::new(10, 42.5),
+    ];
+    db.write_many("edge", &pts).unwrap();
+    db.save(&path).unwrap();
+    let good = fs::read(&path).unwrap();
+    assert_eq!(&good[..8], &FORMAT_MAGIC);
+    let re = Db::open(&path).unwrap();
+    assert_eq!(re.format_version(), FORMAT_VERSION);
+    assert_eq!(
+        re.query(&Query::new("edge", i64::MIN, i64::MAX))
+            .unwrap()
+            .points,
+        pts
+    );
+
+    let muts: [fn(&mut Vec<u8>); 5] = [
+        |b| b[35] ^= 1,
+        |b| {
+            let n = b.len();
+            b[n - 1] ^= 1;
+        },
+        |b| b[12..16].copy_from_slice(&0u32.to_le_bytes()),
+        |b| {
+            b.pop();
+        },
+        |b| b.push(0),
+    ];
+    for m in muts {
+        let mut bad = good.clone();
+        m(&mut bad);
+        fs::write(&path, bad).unwrap();
+        assert!(Db::open(&path).is_err());
+    }
+
+    for (name, ver) in [("v1.shrunk", 1u16), ("v2.shrunk", 2u16)] {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let mut leg = Db::open(&src).unwrap();
+        assert_eq!(leg.format_version(), ver);
+        let up = dir.p(&format!("up-{ver}.shrunk"));
+        leg.save(&up).unwrap();
+        let v3 = Db::open(&up).unwrap();
+        assert_eq!(
+            (v3.format_version(), v3.point_count()),
+            (FORMAT_VERSION, leg.point_count())
+        );
+    }
+}
+
+#[test]
+fn wal_durability_locking_and_corruption() {
+    let dir = TempDir::new("wal");
+    let (path, wp) = (dir.p("db.shrunk"), dir.p("db.shrunk.wal"));
+    let mut db = Db::open_rw_with_block_size(&path, 8).unwrap();
+    assert!(matches!(Db::open_rw(&path), Err(Error::Locked(_))));
+    db.append("s", &[Point::new(1, 10.0), Point::new(2, 20.0)])
+        .unwrap();
+    assert!(!path.exists());
+    drop(db);
+
+    OpenOptions::new()
+        .append(true)
+        .open(&wp)
+        .unwrap()
+        .write_all(&[0x55, 0x66, 0x77])
+        .unwrap();
+    let mut db = Db::open_rw(&path).unwrap();
+    assert!(dir.p("db.shrunk.wal.torn").exists());
+    db.append("s", &[Point::new(3, 30.0)]).unwrap();
+    db.checkpoint().unwrap();
+    assert_eq!(fs::metadata(&wp).unwrap().len(), 0);
+
+    db.append("s", &[Point::new(4, 40.0)]).unwrap();
+    db.append("s", &[Point::new(5, 50.0)]).unwrap();
+    drop(db);
+    assert_eq!(Db::open(&path).unwrap().point_count(), 5);
+
+    let mut bytes = fs::read(&wp).unwrap();
+    let rlen = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    bytes[20 + rlen] ^= 1;
+    fs::write(&wp, bytes).unwrap();
+    assert!(Db::open(&path).is_err());
+}
+
+#[test]
+fn lifecycle_and_cli_end_to_end() {
+    let dir = TempDir::new("life");
+    let path = dir.p("life.shrunk");
+    let mut db = Db::open_rw_with_block_size(&path, 4).unwrap();
+    let pts: Vec<_> = (-10..=10).map(|t| Point::new(t, t as f64)).collect();
+    db.append("raw", &pts).unwrap();
+    assert_eq!(db.oldest_timestamp(), Some(-10));
+    let ds = db.downsample("raw", -10, 10, 10, Agg::Count).unwrap();
+    assert_eq!(
+        ds.points,
+        vec![
+            Point::new(-10, 10.0),
+            Point::new(0, 10.0),
+            Point::new(10, 1.0)
+        ]
+    );
+    assert!(db
+        .rollup_with_limit("raw", "roll", -10..=10, 10, Agg::Count, 2)
+        .is_err());
+    assert_eq!(
+        db.rollup("raw", "roll", -10, 10, 10, Agg::Count).unwrap(),
+        3
+    );
+    assert_eq!(db.delete_range("raw", -5, 4).unwrap().points_deleted, 10);
+    assert_eq!(db.retain_window(10, 5).unwrap().points_deleted, 7);
+    drop(db);
+
+    let mut re = Db::open_rw(&path).unwrap();
+    assert_eq!(re.oldest_timestamp(), Some(5));
+    assert_eq!(re.delete_series("raw").unwrap(), 6);
+    assert!(matches!(
+        re.query(&Query::new("raw", 0, 10)),
+        Err(Error::UnknownSeries(_))
+    ));
+
+    let (cli_db, csv) = (dir.p("cli.db"), dir.p("in.csv"));
+    let run = |cmd: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shrunk"))
+            .arg(cmd)
+            .arg(&cli_db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(
+        "seed",
+        &[
+            "--series",
+            "raw",
+            "--pattern",
+            "counter",
+            "--points",
+            "21",
+            "--start",
+            "-10",
+            "--interval",
+            "1",
+            "--block-size",
+            "4"
+        ]
+    )
+    .status
+    .success());
+    let out = run(
+        "query",
+        &[
+            "--series", "raw", "--agg", "count", "--every", "10", "--csv",
+        ],
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "timestamp,value\n-10,10\n0,10\n10,1\n"
+    );
+    assert!(run(
+        "rollup",
+        &["--series", "raw", "--target", "c", "--every", "10", "--agg", "count"]
+    )
+    .status
+    .success());
+    assert!(
+        run("delete", &["--series", "raw", "--from", "-5", "--to", "4"])
+            .status
+            .success()
+    );
+    assert!(run("retain", &["--now", "10", "--window", "5"])
+        .status
+        .success());
+    assert_eq!(
+        String::from_utf8(run("query", &["--series", "raw", "--agg", "count"]).stdout).unwrap(),
+        "6.000000\n"
+    );
+    assert!(run("delete", &["--series", "raw", "--drop-series"])
+        .status
+        .success());
+    fs::write(
+        &csv,
+        "# hdr\ntimestamp,value\n1,0.000000125\n2,0.000000125\n",
+    )
+    .unwrap();
+    assert!(run(
+        "ingest",
+        &["--series", "bad\nname", "--file", csv.to_str().unwrap()]
+    )
+    .status
+    .success());
+    assert_eq!(
+        String::from_utf8(run("query", &["--series", "bad\nname", "--agg", "avg"]).stdout).unwrap(),
+        "0.000000125\n"
+    );
+    assert!(String::from_utf8(run("stats", &[]).stdout)
+        .unwrap()
+        .contains(r"bad\nname"));
+    assert!(!run("query", &["--series", "c", "--bogus"]).status.success());
+}

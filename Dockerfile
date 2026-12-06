@@ -4,8 +4,6 @@ RUN apk add --no-cache musl-dev
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-# Cargo resolves declared examples when parsing the root manifest.
-COPY examples ./examples
 COPY service ./service
 RUN cargo build --release --locked --manifest-path service/Cargo.toml \
     && mkdir /data && chown 10001:10001 /data
