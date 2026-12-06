@@ -124,6 +124,8 @@ the label on the box.
   verdicts, and trade-offs.
 - [Pre-hardening baseline](docs/BASELINE.md): the numbers this work started
   from.
+- [Decimal erasure experiment](docs/research/erasure-xor.md) measures
+  Elf-inspired mantissa erasure before XOR coding.
 
 ## Community
 

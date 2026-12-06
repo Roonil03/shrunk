@@ -44,3 +44,7 @@ all = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[[example]]
+name = "erasure_bench"
+required-features = ["research"]
