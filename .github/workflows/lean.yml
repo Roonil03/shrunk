@@ -1,0 +1,37 @@
+name: Lean
+
+on:
+  push:
+    branches: [main]
+    paths: ["proofs/**", "scripts/verify-lean.sh", ".github/workflows/lean.yml"]
+  pull_request:
+    paths: ["proofs/**", "scripts/verify-lean.sh", ".github/workflows/lean.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lean:
+    name: Lean proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache Lean 4.19.0
+        id: lean-cache
+        uses: actions/cache@v4
+        with:
+          path: lean-4.19.0-linux
+          key: lean-4.19.0-${{ runner.os }}
+      - name: Download Lean 4.19.0
+        if: steps.lean-cache.outputs.cache-hit != 'true'
+        run: |
+          curl --fail --location --retry 3 -o lean.tar.zst https://github.com/leanprover/lean4/releases/download/v4.19.0/lean-4.19.0-linux.tar.zst
+          echo '6fe3ce97a58f44e2b3567d455b994eacec5bfe9ae7774f2a573444480ba813fe  lean.tar.zst' | sha256sum --check
+          tar --zstd -xf lean.tar.zst
+          rm -f lean.tar.zst
+      - run: LEAN=./lean-4.19.0-linux/bin/lean bash scripts/verify-lean.sh

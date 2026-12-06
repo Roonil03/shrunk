@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   site:
     runs-on: ubuntu-latest
@@ -23,17 +27,39 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: site/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Redis packages
+        id: redis-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/redis-debs
+          key: redis-debs-${{ runner.os }}
       - name: Install Redis for isolated archive tests
         run: |
-          if ! command -v redis-server; then
-            sudo apt-get update
-            sudo apt-get install -y redis-server
+          if ! command -v redis-server >/dev/null 2>&1; then
+            if [ "${{ steps.redis-cache.outputs.cache-hit }}" = "true" ] && ls /tmp/redis-debs/*.deb >/dev/null 2>&1; then
+              sudo dpkg -i /tmp/redis-debs/*.deb || (sudo apt-get update && sudo apt-get install -f -y)
+            else
+              mkdir -p /tmp/redis-debs
+              sudo apt-get update
+              sudo apt-get install -y -d -o dir::cache::archives=/tmp/redis-debs redis-server
+              sudo rm -rf /tmp/redis-debs/partial /tmp/redis-debs/lock
+              sudo dpkg -i /tmp/redis-debs/*.deb || sudo apt-get install -f -y
+            fi
           fi
+      - name: Cache compiled Rust codec oracle
+        id: oracle-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/codec-oracle
+          key: codec-oracle-${{ runner.os }}-${{ hashFiles('src/**', 'site/demo/codec-oracle.rs') }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.oracle-cache.outputs.cache-hit != 'true'
       - name: Compile the Rust block reader for the codec tests
+        if: steps.oracle-cache.outputs.cache-hit != 'true'
         run: |
+          mkdir -p .cache
           rustc --edition=2021 --crate-type=rlib --crate-name shrunk src/lib.rs -o "$RUNNER_TEMP/libshrunk.rlib"
-          rustc --edition=2021 site/demo/codec-oracle.rs --extern shrunk="$RUNNER_TEMP/libshrunk.rlib" -o "$RUNNER_TEMP/codec-oracle"
+          rustc --edition=2021 site/demo/codec-oracle.rs --extern shrunk="$RUNNER_TEMP/libshrunk.rlib" -o .cache/codec-oracle
       - run: npm ci --ignore-scripts
         working-directory: site
       - run: npm run typecheck
@@ -41,7 +67,7 @@ jobs:
       - run: npm test
         working-directory: site
         env:
-          SHRUNK_RUST_ORACLE: ${{ runner.temp }}/codec-oracle
+          SHRUNK_RUST_ORACLE: ${{ github.workspace }}/.cache/codec-oracle
       - run: npm run build
         working-directory: site
 
@@ -59,6 +85,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
       - name: Install locked deployment dependencies
         working-directory: site
         run: |
