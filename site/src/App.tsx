@@ -58,6 +58,25 @@ export default function App() {
   const [codeIdx, setCodeIdx] = useState(0);
   const sunRef = useRef<HTMLVideoElement>(null);
   const reduced = useReducedMotion();
+  // While an in-page navigation scrolls smoothly, the geometry mid-flight
+  // matches no target section; suspend the scroll spy so the highlight does
+  // not flicker back to an earlier section before settling. The expiry timer
+  // runs independently of scroll events so a stalled scroll cannot leave the
+  // highlight stuck until the next scroll.
+  const spyLockRef = useRef<{ index: number; until: number } | null>(null);
+  const spySyncRef = useRef<() => void>(() => {});
+  const spyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearSpyLock = () => {
+    if (spyTimerRef.current !== null) { clearTimeout(spyTimerRef.current); spyTimerRef.current = null; }
+    spyLockRef.current = null;
+  };
+
+  const armSpyLock = (index: number) => {
+    if (spyTimerRef.current !== null) clearTimeout(spyTimerRef.current);
+    spyLockRef.current = { index, until: performance.now() + 3000 };
+    spyTimerRef.current = setTimeout(() => { spyTimerRef.current = null; spyLockRef.current = null; spySyncRef.current(); }, 3000);
+  };
 
   useEffect(() => {
     const sun = sunRef.current;
@@ -71,12 +90,43 @@ export default function App() {
       let next = 0;
       NAV.forEach((s, i) => { const top = document.getElementById(s.id)?.getBoundingClientRect().top; if (top !== undefined && top <= 120) next = i; });
       if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) next = NAV.length - 1;
+      const lock = spyLockRef.current;
+      if (lock) {
+        // Hold the clicked highlight until the spy's own rule would pick the
+        // same section; mid-flight geometry disagrees in either direction.
+        if (performance.now() > lock.until || next === lock.index) {
+          if (spyTimerRef.current !== null) { clearTimeout(spyTimerRef.current); spyTimerRef.current = null; }
+          spyLockRef.current = null;
+        } else {
+          return;
+        }
+      }
       setActiveNav(next);
     };
+    spySyncRef.current = sync;
     sync();
+    // Manual scrolling cancels the lock so the spy follows the user again.
+    // Only keys that scroll the document count; modifier presses and typing
+    // in controls must not interrupt a running navigation.
+    const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " ", "Spacebar"]);
+    const cancelSpyLock = () => {
+      if (!spyLockRef.current) return;
+      clearSpyLock();
+      sync();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !SCROLL_KEYS.has(e.key)) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) return;
+      if (target?.tagName === "BUTTON" && (e.key === " " || e.key === "Spacebar")) return;
+      cancelSpyLock();
+    };
     const onScroll = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; sync(); }); };
     window.addEventListener("scroll", onScroll, { passive: true }); window.addEventListener("resize", onScroll);
-    return () => { mq.removeEventListener("change", syncMq); window.removeEventListener("scroll", onScroll); window.removeEventListener("resize", onScroll); cancelAnimationFrame(raf); };
+    window.addEventListener("wheel", cancelSpyLock, { passive: true });
+    window.addEventListener("touchstart", cancelSpyLock, { passive: true });
+    window.addEventListener("keydown", onKeyDown);
+    return () => { mq.removeEventListener("change", syncMq); window.removeEventListener("scroll", onScroll); window.removeEventListener("resize", onScroll); window.removeEventListener("wheel", cancelSpyLock); window.removeEventListener("touchstart", cancelSpyLock); window.removeEventListener("keydown", onKeyDown); clearSpyLock(); cancelAnimationFrame(raf); };
   }, []);
 
   const series = SERIES[seriesIdx], curStep = STEPS[step], codeTab = CODE_TABS[codeIdx];
@@ -86,7 +136,7 @@ export default function App() {
       <header className={`fixed inset-x-0 top-0 z-50 border-b transition-[background-color,border-color,backdrop-filter] duration-200 ${scrolled ? "border-white/[0.09] bg-[#06080B]/84 backdrop-blur-xl" : "border-white/[0.06] bg-[#06080B]/35 backdrop-blur-md"}`}>
         <div className="wrap flex h-[68px] items-center justify-between gap-3">
           <a href="/" aria-label="shrunk home" className="inline-flex shrink-0 items-center gap-2.5 text-[#F4F7FA] no-underline"><img src="/logo.svg" alt="" width={26} height={26} /><span className="hidden font-display text-[19px] font-semibold tracking-[-0.02em] sm:inline">shrunk</span></a>
-          <div className="flex min-w-0 flex-1 justify-end sm:justify-center"><GooeyNav label="Primary" size={compactNav ? "xs" : "sm"} items={NAV.map((s) => ({ label: s.label, href: `#${s.id}` }))} value={activeNav} onChange={setActiveNav} /></div>
+          <div className="flex min-w-0 flex-1 justify-end sm:justify-center"><GooeyNav label="Primary" size={compactNav ? "xs" : "sm"} items={NAV.map((s) => ({ label: s.label, href: `#${s.id}` }))} value={activeNav} onChange={(i) => { setActiveNav(i); armSpyLock(i); }} /></div>
           <a href="https://github.com/shrunk-db/shrunk" target="_blank" rel="noopener noreferrer" className="hidden shrink-0 items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-3 py-1.5 text-[13px] font-medium text-[#E8EEF4] hover:border-[#3EE6B5]/40 hover:text-white md:inline-flex">GitHub <ArrowUpRight className="size-3.5 text-[#8E9BA9]" aria-hidden /></a>
         </div>
       </header>
@@ -262,7 +312,7 @@ export default function App() {
         </div>
       </footer>
 
-      <ScrollProgress sections={NAV} activeId={NAV[activeNav]?.id ?? NAV[0].id} />
+      <ScrollProgress sections={NAV} activeId={NAV[activeNav]?.id ?? NAV[0].id} onNavigate={(i) => { setActiveNav(i); armSpyLock(i); }} />
     </div>
   );
 }
