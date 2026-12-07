@@ -1,0 +1,117 @@
+# Incremental checkpoints
+
+V3 checkpoints write and sync a complete replacement snapshot, rename it, sync
+the parent directory, reopen and validate the replacement, then truncate and
+sync the WAL. A small append can therefore rewrite every historical block.
+The fixed-append benchmark measures the bytes and latency of that path, plus
+WAL recovery and reads after checkpoint. [Benchmark and results](../Testing.md#checkpoint-cost-after-a-small-append)
+
+## Candidate format
+
+Use a versioned manifest at the canonical database path. The manifest names
+an immutable base snapshot and an ordered, bounded list of immutable delta
+files. All files live beside the WAL in the same directory. Each manifest
+contains a generation, file identifiers and lengths, and a checksum covering
+the metadata. Each delta binds itself to its expected parent generation and
+records the changed series and the blocks to install with the existing block
+framing and checksums. Use private, exclusively created files and validate
+internally generated names within a namespace scoped to one database. Reject
+symlinks and non-regular files. Check cumulative file sizes and block counts
+before publication and bound allocations before reading any payload.
+
+For an append-only checkpoint, track the first changed block for each series.
+An append can add many full blocks, and flushing can replace a previously
+published short tail. Explicit flushes can change block boundaries before a
+checkpoint. Persist the changed suffix and the expected length of the old
+prefix. Validate that a suffix replacement preserves every previously
+published point bit for bit. Cover new series, empty series, and block-limit
+failures. Building a small delta should read only its changed blocks and any
+short tails it replaces. A fresh open validates referenced blocks, reconstructs
+the per-series index in timestamp order and then replays the WAL. Range queries
+keep binary search over this index and access the payloads by file descriptor
+and offset. [V3 block and WAL layout](../Info.md#on-disk-format)
+
+Bound delta count, bytes retained and open file descriptors. At the chosen
+threshold, write a new base and publish it through the same manifest protocol.
+Track ordinary checkpoint cost and compaction cost separately and together.
+Each ordinary checkpoint writes changed blocks and a bounded manifest.
+Compaction writes the full live data and needs room for both generations.
+
+V3 stores each series' block count before its blocks and places the next series
+immediately after them. An in-place append cannot preserve that layout for
+arbitrary updated series. Reflinking a v3 file preserves its single-file
+interface on supporting filesystems, but editing interleaved series can move
+subsequent data and a portable fallback still rewrites it. A single-file
+append-only v4 format could preserve snapshot copies as one file. It needs a
+new commit-pointer protocol, bounded discovery of the last complete commit
+after a torn write, and space reclamation with active readers.
+
+## Publish and recover
+
+Use the existing exclusive WAL lock for publication, maintenance and cleanup.
+Validate the candidate index and open the new payload descriptors before
+publishing. Write and sync every new immutable file and sync the directory
+entries before replacing the root manifest. Write and sync the manifest
+temporary file, rename it over the canonical path, then sync the directory.
+Truncate and sync the WAL only after that durability barrier has succeeded.
+
+During normal append checkpoints, replay of an old WAL against a newly
+published manifest can skip already installed timestamps because the
+checkpoint includes every acknowledged append and preserves existing points.
+For delete, retention or rollup, first publish the append checkpoint and
+durably drain its WAL. Publish the lifecycle change as a new base in a separate
+commit. This order prevents a pre-delete WAL from resurfacing deleted tail
+points or an entire deleted series. Compaction with no logical data change can
+use the append checkpoint protocol.
+
+| Interruption or failure | Required recovery |
+| --- | --- |
+| Before new files and their directory entries are durable | Open the previous root and replay the intact WAL. Ignore unreferenced staging files. |
+| New files durable, manifest incomplete or before rename | Open the previous root and replay the intact WAL. Ignore the manifest temporary file. |
+| After root rename, before its directory sync, including a sync error | Either root can survive a crash. Both have durable referenced files and the WAL remains intact. The live writer must require a successful directory barrier before acknowledging more mutations. |
+| After the root directory sync, before WAL truncation | Open the new root and replay idempotently from the previous WAL. |
+| WAL truncate or sync fails after publication | Open the new root after closing the writer and replay any surviving complete records. The failed writer rejects further mutations. |
+| After the WAL sync, while reclaiming obsolete files | The new manifest is authoritative. Old unreferenced files can remain after a failure and be reclaimed on a later writer open. |
+| Referenced file missing, truncated or inconsistent with the stable manifest | Return a format or I/O error and preserve all files. Falling back to an older generation could omit acknowledged data after the WAL was drained. |
+
+A read-only open captures the root generation and the WAL identity and length,
+opens all referenced files, reads a fixed WAL prefix and checks its starting
+identities again. Retry if the root changed or the WAL was replaced or shrank.
+Apply this check to errors during open as well, so a reader that raced cleanup
+can retry against the new root. A returned reader holds all its payload handles
+for the lifetime of its view. On Unix, reclaiming files by unlink keeps open
+descriptors usable. Confirm lifetime and deletion behavior on each supported
+platform before enabling cleanup. Synchronize the current root directory
+before a reopened writer deletes anything. An uncertain rename should leave
+both generations available for recovery. After a successful barrier, reclaim
+only files in the database's namespace that the committed manifest does not
+reference.
+
+## Compatibility and rollout
+
+An opt-in conversion could write a new v3 base from any readable v1, v2 or v3
+input and its replayed WAL under the writer lock. Stage the new base under a
+generated name, sync it and publish the manifest over the original path. Once
+the root is durable, drain the WAL. An old binary must reject that versioned root. A manifest by itself is
+insufficient for backup. A consistent backup needs the root, every referenced
+file and the WAL from one stopped server or one filesystem snapshot. Restore
+into an empty directory. A portable v3 export needs to materialize the whole
+logical state and have an explicit API. The [container backup procedure](../Container.md#persistence-and-backups),
+[CLI workflow](../Info.md), and browser snapshot reader need a compatibility
+decision before enabling manifest storage.
+
+Before coding the format, decide whether the canonical path may become a
+manifest, how `save` and v3 export will work, and which filesystems and
+platforms support the required sync and reader guarantees. Agree on delta
+limits, compaction scheduling and acceptable startup cost. The service
+serializes writes and explicit checkpoint requests through one writer, so
+measure request stalls during both incremental publication and compaction.
+
+Then build an opt-in prototype and compare against the fixed-append baseline.
+Add repeated small checkpoints, multi-series and short-tail appends, compaction
+and low disk space. Measure bytes written including each manifest and
+amortized compaction, `open` with and without an uncheckpointed WAL, a narrow
+historical and recent query, and a full scan across segments. Add deterministic
+fault tests at every publish boundary, reader races during reclamation,
+directory alias checks, v1/v2/v3 conversion, and backup/restore before offering
+a default migration.
