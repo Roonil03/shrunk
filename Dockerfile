@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.100.0-alpine AS build
+# Pin the build stage to a reviewed digest so release builds use the same base
+# image until it is explicitly updated; keep the version tag readable here.
+# rust:1.100.0-alpine
+FROM rust@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
