@@ -73,7 +73,7 @@ The hosted demo has its own Node test suite:
 
 ```sh
 cd site && npm test
-cd site && npm run typecheck
+npm run typecheck
 ```
 
 The archive tests use a local `redis-server` (or `REDIS_SERVER_BIN`). The demo's
