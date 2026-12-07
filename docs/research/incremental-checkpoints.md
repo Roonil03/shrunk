@@ -50,14 +50,14 @@ after a torn write, and space reclamation with active readers.
 
 Use the existing exclusive WAL writer lock for publication, maintenance and
 cleanup. The proposed format also requires a permanent per-database WAL read
-lock file beside the WAL. Create it before publishing the first manifest and
-keep its identity stable for the database's lifetime. Readers open it read-only
-and take a shared lock. While holding the WAL writer lock, the writer takes
-the WAL read lock exclusively for operations that can shrink or replace the
-WAL or overwrite its existing bytes. This includes checkpoint truncation,
-rollback and startup recovery. Hold the exclusive lock through the WAL sync
-attempt. Ordinary appends at the end can proceed while readers hold the
-shared lock.
+lock file beside the WAL. Create it only after a standalone root is durable
+and before publishing the first manifest. Keep the lock file's identity
+stable for the database's lifetime. Readers open it read-only and take a
+shared lock. While holding the WAL writer lock, the writer takes the WAL
+read lock exclusively for operations that can shrink or replace the WAL or
+overwrite its existing bytes. This includes checkpoint truncation, rollback
+and startup recovery. Hold the exclusive lock through the WAL sync attempt.
+Ordinary appends at the end can proceed while readers hold the shared lock.
 
 Validate the candidate index and open the new payload descriptors before
 publishing. Write and sync every new immutable file and sync the directory
@@ -77,7 +77,8 @@ use the append checkpoint protocol.
 
 | Interruption or failure | Required recovery |
 | --- | --- |
-| Before new files and their directory entries are durable | Open the previous root and replay the intact WAL. Ignore unreferenced staging files. |
+| During the initial standalone checkpoint of a WAL-only database | If the root is absent, replay the intact WAL. If the standalone snapshot survived, open it and replay any remaining WAL idempotently. The manifest lock is created only after this checkpoint. |
+| Before new manifest files and their directory entries are durable | Open the previous root and replay the intact WAL. Ignore unreferenced staging files. |
 | New files durable, manifest incomplete or before rename | Open the previous root and replay the intact WAL. Ignore the manifest temporary file. A legacy root also ignores any WAL read lock left by an interrupted conversion. |
 | After root rename, before its directory sync, including a sync error | Either root can survive a crash. Both have durable referenced files and the WAL remains intact. The live writer must require a successful directory barrier before acknowledging more mutations. |
 | After the root directory sync, before WAL truncation | Open the new root and replay idempotently from the previous WAL. The writer waits for readers holding the shared WAL read lock before truncating. |
@@ -85,10 +86,26 @@ use the append checkpoint protocol.
 | After the WAL sync, while reclaiming obsolete files | The new manifest is authoritative. Old unreferenced files can remain after a failure and be reclaimed on a later writer open. |
 | Referenced file missing, truncated or inconsistent with the stable manifest | Return a format or I/O error and preserve all files. Falling back to an older generation could omit acknowledged data after the WAL was drained. |
 
-A read-only open first detects the root format. Standalone v1, v2 and v3
-snapshots use the existing snapshot and WAL open path. That path reads only
-the snapshot and any WAL, so it works in a read-only directory and ignores
-a WAL read lock left by an interrupted conversion.
+An absent canonical root with a surviving WAL read lock is a format or I/O
+error for readers and writers. Preserve the files. The manifest protocol has
+a durable predecessor root by the time that lock is created. With neither
+root nor lock, a read-only open returns `NotFound` if the WAL is also absent.
+A writer can create a new legacy WAL in this state. If a WAL exists, use the
+existing WAL-only open path.
+
+WAL-only read-only open takes its block size from a valid WAL header and
+replays the valid record prefix. An empty WAL or a WAL shorter than its
+header yields an empty database on read-only open. A writer initializes a
+complete header in that case. With a valid header, a read-only open skips
+a torn trailing record and writer recovery preserves the torn suffix before
+truncating it. A complete invalid header or corruption before a later valid
+record returns an error.
+
+If the root exists, detect its format. Reject an unknown or malformed root.
+Standalone v1, v2 and v3 snapshots use the existing snapshot and WAL open
+path. It works in a read-only directory and ignores a WAL read lock left by
+an interrupted conversion. Use the existing root and WAL rechecks for both
+legacy paths.
 
 For a manifest root, a read-only open must open the existing WAL read lock
 file read-only. A missing or invalid lock file is a format or I/O error.
@@ -97,12 +114,12 @@ identity changed since format detection, release the lock and retry.
 Capture the root identity and generation and the WAL identity and length
 (or its absence). Open the referenced files and replay complete records
 within that WAL prefix. Hold the shared lock while rechecking the captured
-identities. Retry if the root identity or generation
-changed or if the WAL appeared, disappeared, was replaced or shrank. The
-lock prevents truncation and refill during the read even when the final WAL
-length would have matched the captured length. Recheck on open errors as
-well, so a reader that raced cleanup can retry against the new root. Release
-the WAL read lock before retrying or returning. A returned reader holds all
+identities. Retry if the root identity or generation changed or if the WAL
+appeared, disappeared, was replaced or shrank. The lock prevents truncation
+and refill during the read even when the final WAL length would have matched
+the captured length. Recheck on open errors as well, so a reader that raced
+cleanup can retry against the new root. Release the WAL read lock before
+retrying or returning. A returned reader holds all
 its payload handles for the lifetime of its view. On Unix, reclaiming files
 by unlink keeps open descriptors usable. Confirm lifetime and deletion
 behavior on each supported platform before enabling cleanup. Synchronize the
@@ -115,19 +132,25 @@ namespace that the committed manifest does not reference.
 
 Perform opt-in conversion offline. Stop legacy writers and let active
 readers finish, then keep the database closed to new opens through
-publication and WAL drain. Under the writer lock, write a new v3 base from
-the v1, v2 or v3 snapshot and its replayed WAL. Stage and sync the base and
-establish the WAL read lock before publishing the manifest over the original
-path. Once the root is durable, drain and sync the WAL under the exclusive
-WAL read lock. If conversion is interrupted, recover using the surviving
-root before reopening for normal access. An old binary must reject a
+publication and WAL drain. For a WAL-only input, run the existing standalone
+v3 checkpoint under the writer lock first. Sync the replacement snapshot
+and its directory before truncating its WAL. A crash before that barrier
+can leave no snapshot, so retain the recoverable WAL until the barrier
+succeeds. Continue conversion only after this initial checkpoint succeeds.
+
+Under the writer lock, write a new v3 base from the v1, v2 or v3 snapshot
+and its replayed WAL. Stage and sync the base and establish the WAL read
+lock once the standalone root is durable. Publish the manifest over the
+original path. Once the root is durable, drain and sync the WAL under the
+exclusive WAL read lock. If conversion is interrupted, follow the recovery
+table before reopening for normal access. An old binary must reject a
 published manifest root.
 
-A consistent backup needs the root, every referenced file and the WAL
-from one stopped server or one filesystem snapshot. Restore into an empty
-directory and establish its WAL read lock before serving readers. A portable
-v3 export needs to materialize the whole logical state and have an explicit
-API. The [container backup procedure](../Container.md#persistence-and-backups),
+A consistent manifest backup needs the root, every referenced file and the
+WAL from one stopped server or one filesystem snapshot. Restore into an
+empty directory and establish its WAL read lock before serving readers. A
+portable v3 export needs to materialize the whole logical state and have an
+explicit API. The [container backup procedure](../Container.md#persistence-and-backups),
 [CLI workflow](../Info.md), and browser snapshot reader need a compatibility
 decision before enabling manifest storage.
 
@@ -144,5 +167,5 @@ and low disk space. Measure bytes written including each manifest and
 amortized compaction, `open` with and without an uncheckpointed WAL, a narrow
 historical and recent query, and a full scan across segments. Add deterministic
 fault tests at every publish boundary, reader races during reclamation and
-WAL truncation, directory alias checks, read-only legacy opens, interrupted
-v1/v2/v3 conversion, and backup/restore before offering a default migration.
+WAL truncation, directory alias checks, legacy and WAL-only opens, interrupted
+first publication, and backup/restore before offering a default migration.
