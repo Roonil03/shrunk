@@ -106,13 +106,22 @@ export default function App() {
     spySyncRef.current = sync;
     sync();
     // Manual scrolling cancels the lock so the spy follows the user again.
+    // Only keys that scroll the document count; modifier presses and typing
+    // in controls must not interrupt a running navigation.
+    const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " ", "Spacebar"]);
     const cancelSpyLock = () => clearSpyLock();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) return;
+      if (SCROLL_KEYS.has(e.key)) clearSpyLock();
+    };
     const onScroll = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; sync(); }); };
     window.addEventListener("scroll", onScroll, { passive: true }); window.addEventListener("resize", onScroll);
     window.addEventListener("wheel", cancelSpyLock, { passive: true });
     window.addEventListener("touchstart", cancelSpyLock, { passive: true });
-    window.addEventListener("keydown", cancelSpyLock);
-    return () => { mq.removeEventListener("change", syncMq); window.removeEventListener("scroll", onScroll); window.removeEventListener("resize", onScroll); window.removeEventListener("wheel", cancelSpyLock); window.removeEventListener("touchstart", cancelSpyLock); window.removeEventListener("keydown", cancelSpyLock); clearSpyLock(); cancelAnimationFrame(raf); };
+    window.addEventListener("keydown", onKeyDown);
+    return () => { mq.removeEventListener("change", syncMq); window.removeEventListener("scroll", onScroll); window.removeEventListener("resize", onScroll); window.removeEventListener("wheel", cancelSpyLock); window.removeEventListener("touchstart", cancelSpyLock); window.removeEventListener("keydown", onKeyDown); clearSpyLock(); cancelAnimationFrame(raf); };
   }, []);
 
   const series = SERIES[seriesIdx], curStep = STEPS[step], codeTab = CODE_TABS[codeIdx];
