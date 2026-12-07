@@ -19,7 +19,9 @@ pub fn codec_decode(data: &[u8]) {
 }
 
 fn samples(data: &[u8]) -> Vec<Point> {
-    data.chunks_exact(16)
+    data.as_chunks::<16>()
+        .0
+        .iter()
         .take(MAX_POINTS)
         .map(|b| {
             Point::new(
