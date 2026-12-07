@@ -109,12 +109,17 @@ export default function App() {
     // Only keys that scroll the document count; modifier presses and typing
     // in controls must not interrupt a running navigation.
     const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " ", "Spacebar"]);
-    const cancelSpyLock = () => clearSpyLock();
+    const cancelSpyLock = () => {
+      if (!spyLockRef.current) return;
+      clearSpyLock();
+      sync();
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || !SCROLL_KEYS.has(e.key)) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) return;
-      if (SCROLL_KEYS.has(e.key)) clearSpyLock();
+      if (target?.tagName === "BUTTON" && (e.key === " " || e.key === "Spacebar")) return;
+      cancelSpyLock();
     };
     const onScroll = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; sync(); }); };
     window.addEventListener("scroll", onScroll, { passive: true }); window.addEventListener("resize", onScroll);
