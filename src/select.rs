@@ -3,6 +3,9 @@
 use crate::db::ScanRange;
 use crate::{Agg, Db, Error, Point, Predicate, QueryStats, Result};
 
+const MAX_SELECT_BYTES: usize = 64 * 1024;
+const MAX_SELECT_COMPARISONS: usize = 64;
+
 /// Projected rows and storage work performed by a SELECT statement.
 #[derive(Debug)]
 pub struct SelectResult {
@@ -44,8 +47,12 @@ impl Db {
     /// # Errors
     ///
     /// Returns an error on unsupported syntax, unknown series, corrupt data, or
-    /// a point result that exceeds the query point budget.
+    /// a point result that exceeds the query point budget. Statements can be up
+    /// to 64 KiB long and contain up to 64 comparisons.
     pub fn select(&self, sql: &str) -> Result<SelectResult> {
+        if sql.len() > MAX_SELECT_BYTES {
+            return Err(Error::Limit("SELECT statement exceeds 64 KiB".into()));
+        }
         let query = Parser::new(sql).parse()?;
         let range = ScanRange {
             start: query.start,
@@ -181,7 +188,7 @@ impl<'a> Parser<'a> {
             limit: None,
         };
         if self.take_keyword("WHERE") {
-            loop {
+            for comparison in 0..MAX_SELECT_COMPARISONS {
                 let column = self.word();
                 if column.eq_ignore_ascii_case("timestamp") {
                     let op = self.comparison()?;
@@ -204,6 +211,9 @@ impl<'a> Parser<'a> {
                 }
                 if !self.take_keyword("AND") {
                     break;
+                }
+                if comparison + 1 == MAX_SELECT_COMPARISONS {
+                    return Err(Error::Limit("SELECT WHERE exceeds 64 comparisons".into()));
                 }
             }
             query.excluded.sort_unstable();

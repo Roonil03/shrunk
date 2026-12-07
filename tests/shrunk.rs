@@ -383,6 +383,105 @@ fn select_timestamp_bounds_aggregate_semantics_and_syntax_errors() {
 }
 
 #[test]
+fn select_limits_statement_bytes_and_comparisons() {
+    let mut db = Db::new();
+    db.write("s", 0, 1.0).unwrap();
+    let mut statement = String::from("SELECT * FROM s");
+    statement.push_str(&" ".repeat(64 * 1024 - statement.len()));
+    assert!(db.select(&statement).is_ok());
+    statement.push(' ');
+    assert!(matches!(db.select(&statement), Err(Error::Limit(_))));
+
+    let comparisons = ["timestamp >= 0", "value > -1"].repeat(32).join(" AND ");
+    let mut statement = format!("SELECT * FROM s WHERE {comparisons}");
+    assert!(db.select(&statement).is_ok());
+    statement.push_str(" AND timestamp <= 9");
+    assert!(matches!(db.select(&statement), Err(Error::Limit(_))));
+}
+
+#[test]
+#[ignore = "release query microbenchmark"]
+fn select_query_benchmark() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn measure<T>(label: &str, iterations: usize, mut run: impl FnMut() -> T) {
+        let mut samples = [0.0; 7];
+        black_box(run());
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                black_box(run());
+            }
+            *sample = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("{label}: {:.3} µs", samples[3]);
+    }
+
+    let mut db = Db::new();
+    let points = generate(Pattern::Cpu, 131_072, 0, 1);
+    db.write_many("cpu", &points).unwrap();
+    let forward = Query::new("cpu", 100_000, 105_000)
+        .filter(Predicate::Gt(55.0))
+        .limit(25);
+    let forward_sql = "SELECT * FROM cpu WHERE timestamp >= 100000 AND timestamp <= 105000
+        AND value > 55 LIMIT 25";
+    let average_sql = "SELECT AVG(value) FROM cpu";
+    let latest_sql = "SELECT * FROM cpu ORDER BY timestamp DESC LIMIT 10";
+    let all = Query::new("cpu", 0, 131_071);
+    let legacy_latest = || {
+        db.query(black_box(&all))
+            .unwrap()
+            .points
+            .into_iter()
+            .rev()
+            .take(10)
+            .collect::<Vec<_>>()
+    };
+
+    let result = db.select(forward_sql).unwrap();
+    assert!(matches!(
+        result.rows,
+        SelectRows::TimestampValue(rows) if rows == db.query(&forward).unwrap().points
+    ));
+    let latest = db.select(latest_sql).unwrap();
+    assert!(matches!(latest.rows, SelectRows::TimestampValue(rows) if rows == legacy_latest()));
+    assert_eq!(
+        (
+            latest.stats.blocks_decoded,
+            latest.stats.blocks_skipped_limit
+        ),
+        (1, 127)
+    );
+    let average = db.select(average_sql).unwrap();
+    assert_eq!(
+        (average.stats.fast_blocks, average.stats.blocks_decoded),
+        (128, 0)
+    );
+    println!("Latest 10 decoded 1 block and skipped 127 by limit");
+    println!("Full SELECT AVG used 128 metadata blocks");
+
+    measure("query forward filter + limit 25", 700, || {
+        db.query(black_box(&forward)).unwrap()
+    });
+    measure("SELECT forward filter + limit 25", 700, || {
+        db.select(black_box(forward_sql)).unwrap()
+    });
+    measure("aggregate full average", 1500, || {
+        db.aggregate(black_box("cpu"), 0, 131_071, Agg::Avg, None)
+            .unwrap()
+    });
+    measure("SELECT full average", 1500, || {
+        db.select(black_box(average_sql)).unwrap()
+    });
+    measure("query full scan then take latest 10", 30, legacy_latest);
+    measure("SELECT latest 10", 700, || {
+        db.select(black_box(latest_sql)).unwrap()
+    });
+}
+
+#[test]
 fn select_cli_csv_and_explain() {
     let dir = TempDir::new("select");
     let path = dir.p("select.shrunk");

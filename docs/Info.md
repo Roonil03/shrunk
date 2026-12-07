@@ -83,40 +83,16 @@ aggregate states.
 
 ### SELECT
 
-`select` reads one series. Pass the whole statement as one argument.
+`select` reads one series. Pass the whole statement as one argument, as in the
+CLI example above. It can project timestamp and value columns or return a
+single aggregate. Use `WHERE` to combine comparisons with `AND`, and
+`ORDER BY timestamp DESC LIMIT n` to find the latest matching points.
 
-```text
-SELECT projection FROM series
-  [WHERE column operator number [AND column operator number ...]]
-  [ORDER BY timestamp [ASC|DESC]] [LIMIT n] [;]
-```
-
-- Project `timestamp`, `value`, both in either order, or `*` for
-  `timestamp, value`. An aggregate projection is one of `COUNT(*)`,
-  `SUM(value)`, `MIN(value)`, `MAX(value)`, or `AVG(value)`.
-- SQL keywords, column names, and function names are case-insensitive. Series
-  names are case-sensitive. A bare name begins with an ASCII letter or
-  underscore and can continue with ASCII letters, digits, underscores, and
-  dots. Use double quotes for other names and double embedded double quotes,
-  for example `FROM "plant ""A"""`.
-- Comparisons use `=`, `!=`, `<>`, `<`, `<=`, `>`, or `>=`.
-  Timestamp literals are signed 64-bit integer milliseconds. Value literals
-  are finite decimals, including scientific notation. Stored values use
-  floating-point comparison, so a NaN matches only `!=` and `<>`.
-- Point rows default to ascending timestamp order. `ORDER BY` applies to point
-  projections. `LIMIT` is a nonnegative integer applied after filtering and
-  ordering. `LIMIT 0` produces zero rows, including for aggregates.
-- `COUNT(*)` counts every matching point, including NaNs, and returns zero
-  when no point matches. The other aggregates return `null` on empty input
-  and ignore NaNs. With all-NaN input, sum returns zero and min, max, and
-  average return `null`. Infinities follow ordinary floating-point arithmetic.
-- Rows use space-separated columns by default. `--csv` adds a header and
-  uses commas. `--explain` writes query statistics to stderr. Timestamp
-  ranges and value comparisons use block metadata to skip payloads.
-  Eligible whole blocks can also answer aggregates from their metadata.
-
-Unsupported clauses and multiple statements produce an input error. A
-missing series produces an unknown-series error.
+The statement may be up to 64 KiB with up to 64 comparisons. `LIMIT 0`
+returns zero rows. Rows use space-separated columns by default. `--csv`
+adds a header and uses commas, and `--explain` writes query statistics to
+stderr. See the [SELECT query microbenchmark](Testing.md#select-query-microbenchmark)
+for the block-skip and metadata fast paths.
 
 ## Library
 
