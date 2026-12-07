@@ -67,6 +67,22 @@ cargo test codec::tests::randomized_roundtrips_for_every_codec
 cargo test --test integration wal
 ```
 
+## Website demo tests
+
+The hosted demo has its own Node test suite:
+
+```sh
+cd site && npm test
+cd site && npm run typecheck
+```
+
+The archive tests use a local `redis-server` (or `REDIS_SERVER_BIN`). The demo's
+upstream readers — the NOAA feed and the archive Redis REST adapter — parse
+responses through a bounded reader in `site/demo/http.mjs` that rejects bodies
+beyond a byte budget before parsing (`maxFeedBytes` for the feed,
+`ARCHIVE_LIMITS.maxResponseBytes` for Redis REST), so an anomalous upstream
+fails through the demo's normal error paths.
+
 Legacy format fixtures live in `tests/fixtures/`:
 
 - `v1.shrunk`: a v1 database used by the migration test.
