@@ -100,7 +100,9 @@ The HTTP service accepts structured JSON at `POST /v1/query` and
 rollups and writes continue to use the existing interfaces.
 See [HTTP endpoints](Container.md) and the [CLI and library reference](Info.md).
 
-One statement and one series are supported. Unsupported syntax, including
+One statement and one series are supported. A statement may contain up to
+64 KiB of UTF-8 text and 64 comparisons in its WHERE clause. Exceeding
+either bound returns a limit error. Unsupported syntax, including
 joins, aliases, expressions, OR, GROUP BY, ORDER BY value and multiple
 statements, produces an error. SQLite database files and SQL writes are
 outside the scope of this query interface.
