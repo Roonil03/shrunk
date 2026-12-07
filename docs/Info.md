@@ -13,6 +13,8 @@ shrunk query <db> --series NAME [--from MS] [--to MS]
               [--gt X|--ge X|--lt X|--le X|--eq X|--ne X]
               [--every MS] [--limit N] [--csv] [--explain]
 
+shrunk select <db> '<SELECT statement>' [--csv] [--explain]
+
 shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
 shrunk retain <db> --since MS
 shrunk retain <db> --now MS --window MS
@@ -40,6 +42,7 @@ shrunk stats /tmp/cpu.db
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --agg avg --explain
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --gt 60 --limit 5
 shrunk query /tmp/cpu.db --series cpu --every 60000 --agg avg --csv --explain
+shrunk select /tmp/cpu.db 'SELECT timestamp, value FROM cpu WHERE value > 60 ORDER BY timestamp DESC LIMIT 5' --csv
 shrunk rollup /tmp/cpu.db --series cpu --target cpu.minute --every 60000 --agg avg
 shrunk delete /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000059999
 shrunk retain /tmp/cpu.db --now 1700086400000 --window 86400000
@@ -78,6 +81,43 @@ rebuilding. A rollup cannot be safely averaged again without retaining each
 bucket's source count; the stored points are aggregate values, not weighted
 aggregate states.
 
+### SELECT
+
+`select` reads one series. Pass the whole statement as one argument.
+
+```text
+SELECT projection FROM series
+  [WHERE column operator number [AND column operator number ...]]
+  [ORDER BY timestamp [ASC|DESC]] [LIMIT n] [;]
+```
+
+- Project `timestamp`, `value`, both in either order, or `*` for
+  `timestamp, value`. An aggregate projection is one of `COUNT(*)`,
+  `SUM(value)`, `MIN(value)`, `MAX(value)`, or `AVG(value)`.
+- SQL keywords, column names, and function names are case-insensitive. Series
+  names are case-sensitive. A bare name begins with an ASCII letter or
+  underscore and can continue with ASCII letters, digits, underscores, and
+  dots. Use double quotes for other names and double embedded double quotes,
+  for example `FROM "plant ""A"""`.
+- Comparisons use `=`, `!=`, `<>`, `<`, `<=`, `>`, or `>=`.
+  Timestamp literals are signed 64-bit integer milliseconds. Value literals
+  are finite decimals, including scientific notation. Stored values use
+  floating-point comparison, so a NaN matches only `!=` and `<>`.
+- Point rows default to ascending timestamp order. `ORDER BY` applies to point
+  projections. `LIMIT` is a nonnegative integer applied after filtering and
+  ordering. `LIMIT 0` produces zero rows, including for aggregates.
+- `COUNT(*)` counts every matching point, including NaNs, and returns zero
+  when no point matches. The other aggregates return `null` on empty input
+  and ignore NaNs. With all-NaN input, sum returns zero and min, max, and
+  average return `null`. Infinities follow ordinary floating-point arithmetic.
+- Rows use space-separated columns by default. `--csv` adds a header and
+  uses commas. `--explain` writes query statistics to stderr. Timestamp
+  ranges and value comparisons use block metadata to skip payloads.
+  Eligible whole blocks can also answer aggregates from their metadata.
+
+Unsupported clauses and multiple statements produce an input error. A
+missing series produces an unknown-series error.
+
 ## Library
 
 ```rust
@@ -108,6 +148,11 @@ println!("{} hot points", hot.points.len());
 
 let avg = db.aggregate("cpu", 0, i64::MAX, Agg::Avg, None).unwrap();
 println!("avg = {:?}", avg.value);
+
+let latest = db
+    .select("SELECT timestamp FROM cpu WHERE value >= 50 ORDER BY timestamp DESC LIMIT 5")
+    .unwrap();
+println!("latest = {:?}", latest.rows);
 ```
 
 Writes must be strictly increasing per series. A point older than the last one
