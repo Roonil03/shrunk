@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
 use shrunk::bits::{BitReader, BitWriter};
 use shrunk::gen::{generate, Pattern};
@@ -10,6 +11,9 @@ use shrunk::{
     Agg, Block, Codec, Db, Error, Point, Predicate, Query, SelectRows, SelectValue, FORMAT_MAGIC,
     FORMAT_VERSION,
 };
+
+// A child can inherit a WAL lock between fork and exec while another test reopens the database.
+static WAL_REOPEN: RwLock<()> = RwLock::new(());
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -652,6 +656,7 @@ fn select_query_benchmark() {
 
 #[test]
 fn select_cli_csv_and_explain() {
+    let _guard = WAL_REOPEN.read().unwrap();
     let dir = TempDir::new("select");
     let path = dir.p("select.shrunk");
     let mut db = Db::with_block_size(2);
@@ -744,6 +749,7 @@ fn snapshots_legacy_v1_v2_and_corruption() {
 
 #[test]
 fn wal_durability_locking_and_corruption() {
+    let _guard = WAL_REOPEN.write().unwrap();
     let dir = TempDir::new("wal");
     let (path, wp) = (dir.p("db.shrunk"), dir.p("db.shrunk.wal"));
     let mut db = Db::open_rw_with_block_size(&path, 8).unwrap();
@@ -779,6 +785,7 @@ fn wal_durability_locking_and_corruption() {
 
 #[test]
 fn lifecycle_and_cli_end_to_end() {
+    let _guard = WAL_REOPEN.write().unwrap();
     let dir = TempDir::new("life");
     let path = dir.p("life.shrunk");
     let mut db = Db::open_rw_with_block_size(&path, 4).unwrap();
