@@ -181,6 +181,17 @@ one, and skip 63 by the limit. Two release runs on Linux x86-64 (Core i5-8265U,
 Rust 1.99.1) reported 14.2–14.3 µs per integer cursor query and 14.0–14.2 µs per
 UTC cursor query.
 
+For grouped SELECT, run the bucket benchmark on the same generated workload.
+
+```sh
+cargo test --locked --release --test shrunk select_bucket_query_benchmark -- --ignored --nocapture
+```
+
+It reports timings and block work for aligned 4,096 ms buckets, the first four
+of those buckets, and unaligned 1,000 ms buckets with a time and value filter.
+It compares with grouping materialized query points and with downsampling for
+the aligned case.
+
 ## Reproducible compression benchmarks
 
 Build in release mode first:

@@ -752,25 +752,27 @@ fn select_limits_where_nesting_on_small_stack() {
         .unwrap();
 }
 
+fn measure_query<T>(label: &str, iterations: usize, mut run: impl FnMut() -> T) {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mut samples = [0.0; 7];
+    black_box(run());
+    for sample in &mut samples {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            black_box(run());
+        }
+        *sample = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+    }
+    samples.sort_by(f64::total_cmp);
+    println!("{label}: {:.3} µs", samples[3]);
+}
+
 #[test]
 #[ignore = "release query microbenchmark"]
 fn select_query_benchmark() {
     use std::hint::black_box;
-    use std::time::Instant;
-
-    fn measure<T>(label: &str, iterations: usize, mut run: impl FnMut() -> T) {
-        let mut samples = [0.0; 7];
-        black_box(run());
-        for sample in &mut samples {
-            let start = Instant::now();
-            for _ in 0..iterations {
-                black_box(run());
-            }
-            *sample = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
-        }
-        samples.sort_by(f64::total_cmp);
-        println!("{label}: {:.3} µs", samples[3]);
-    }
 
     let mut db = Db::new();
     let points = generate(Pattern::Cpu, 131_072, 0, 1);
@@ -858,35 +860,35 @@ fn select_query_benchmark() {
     );
     println!("Combined SELECT decoded 2 blocks and skipped 126 by time");
 
-    measure("query forward filter + limit 25", 700, || {
+    measure_query("query forward filter + limit 25", 700, || {
         db.query(black_box(&forward)).unwrap()
     });
-    measure("SELECT forward filter + limit 25", 700, || {
+    measure_query("SELECT forward filter + limit 25", 700, || {
         db.select(black_box(forward_sql)).unwrap()
     });
-    measure("aggregate full average", 1500, || {
+    measure_query("aggregate full average", 1500, || {
         db.aggregate(black_box("cpu"), 0, 131_071, Agg::Avg, None)
             .unwrap()
     });
-    measure("SELECT full average", 1500, || {
+    measure_query("SELECT full average", 1500, || {
         db.select(black_box(average_sql)).unwrap()
     });
-    measure("query full scan then take latest 10", 30, legacy_latest);
-    measure("SELECT latest 10", 700, || {
+    measure_query("query full scan then take latest 10", 30, legacy_latest);
+    measure_query("SELECT latest 10", 700, || {
         db.select(black_box(latest_sql)).unwrap()
     });
-    measure("SELECT cursor page, integer", 700, || {
+    measure_query("SELECT cursor page, integer", 700, || {
         db.select(black_box(cursor_sql)).unwrap()
     });
-    measure("SELECT cursor page, UTC literal", 700, || {
+    measure_query("SELECT cursor page, UTC literal", 700, || {
         db.select(black_box(utc_cursor_sql)).unwrap()
     });
-    measure(
+    measure_query(
         "query full scan then apply combined filter",
         30,
         combined_reference,
     );
-    measure("SELECT combined filter", 700, || {
+    measure_query("SELECT combined filter", 700, || {
         db.select(black_box(combined_sql)).unwrap()
     });
 }
@@ -924,6 +926,420 @@ fn select_cli_csv_and_explain() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected input after SELECT"));
+}
+
+#[test]
+fn select_buckets_match_naive_filtered_aggregates() {
+    use std::collections::BTreeMap;
+
+    let mut db = Db::with_block_size(6);
+    let points: Vec<_> = (-30_i64..=37)
+        .map(|ts| {
+            let value = match ts.rem_euclid(7) {
+                0 => f64::NAN,
+                1 => -0.0,
+                _ => (ts % 5) as f64,
+            };
+            Point::new(ts, value)
+        })
+        .collect();
+    db.write_many("s", &points).unwrap();
+
+    for width in [1, 7, 12] {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for p in points
+            .iter()
+            .filter(|p| (-22..=36).contains(&p.ts) && p.ts != 9 && p.value != -2.0)
+        {
+            let width = i128::from(width);
+            let ts = i128::from(p.ts).div_euclid(width) * width;
+            groups.entry(ts as i64).or_default().push(p.value);
+        }
+        for (sql, agg) in [
+            ("COUNT(*)", Agg::Count),
+            ("SUM(value)", Agg::Sum),
+            ("MIN(value)", Agg::Min),
+            ("MAX(value)", Agg::Max),
+            ("AVG(value)", Agg::Avg),
+        ] {
+            let expected: Vec<_> = groups
+                .iter()
+                .map(|(&ts, values)| {
+                    let numbers = values.iter().copied().filter(|v| !v.is_nan());
+                    let value = match agg {
+                        Agg::Count => SelectValue::Count(values.len() as u64),
+                        Agg::Sum => SelectValue::Number(numbers.sum()),
+                        Agg::Min => numbers
+                            .reduce(f64::min)
+                            .map_or(SelectValue::Null, SelectValue::Number),
+                        Agg::Max => numbers
+                            .reduce(f64::max)
+                            .map_or(SelectValue::Null, SelectValue::Number),
+                        Agg::Avg => {
+                            let count = numbers.clone().count();
+                            if count == 0 {
+                                SelectValue::Null
+                            } else {
+                                SelectValue::Number(numbers.sum::<f64>() / count as f64)
+                            }
+                        }
+                    };
+                    (ts, value)
+                })
+                .collect();
+            for limit in [0, 1, 2, expected.len(), expected.len() + 1] {
+                let result = db
+                    .select(&format!(
+                        "SELECT {sql} FROM s WHERE timestamp >= -22 AND timestamp <= 36
+                         AND timestamp <> 9 AND value != -2 GROUP BY time_bucket({width})
+                         LIMIT {limit};"
+                    ))
+                    .unwrap();
+                let SelectRows::Buckets { function, rows } = result.rows else {
+                    panic!("expected bucket rows");
+                };
+                assert_eq!(function, agg);
+                assert_eq!(rows, expected[..limit.min(expected.len())]);
+            }
+        }
+    }
+}
+
+#[test]
+fn select_buckets_metadata_and_limit_complete_each_bucket() {
+    let mut db = Db::with_block_size(4);
+    let points: Vec<_> = (0..33).map(|ts| Point::new(ts, ts as f64)).collect();
+    db.write_many("s", &points).unwrap();
+
+    let first = db
+        .select("SELECT AVG(value) FROM s group by TIME_BUCKET (8) LIMIT 1")
+        .unwrap();
+    assert!(matches!(
+        first.rows,
+        SelectRows::Buckets { rows, .. } if rows == [(0, SelectValue::Number(3.5))]
+    ));
+    assert_eq!(first.stats.fast_blocks, 2);
+    assert_eq!(first.stats.blocks_decoded, 0);
+    assert_eq!(first.stats.blocks_skipped_limit, 6);
+
+    let bounded = db
+        .select(
+            "SELECT COUNT(*) FROM s WHERE timestamp >= 5 AND timestamp <= 32 AND timestamp != 13
+             GROUP BY time_bucket(8)",
+        )
+        .unwrap();
+    assert!(matches!(
+        bounded.rows,
+        SelectRows::Buckets { rows, .. } if rows == [
+            (0, SelectValue::Count(3)),
+            (8, SelectValue::Count(7)),
+            (16, SelectValue::Count(8)),
+            (24, SelectValue::Count(8)),
+            (32, SelectValue::Count(1)),
+        ]
+    ));
+    assert_eq!(bounded.stats.blocks_skipped_time, 1);
+    assert_eq!(bounded.stats.fast_blocks, 5);
+    assert_eq!(bounded.stats.blocks_decoded, 2);
+    assert_eq!(bounded.stats.pending_points, 1);
+
+    let no_rows = db
+        .select("SELECT COUNT(*) FROM s GROUP BY time_bucket(8) LIMIT 0")
+        .unwrap();
+    assert!(matches!(no_rows.rows, SelectRows::Buckets { rows, .. } if rows.is_empty()));
+    assert_eq!(no_rows.stats.blocks_visited, 0);
+    assert_eq!(no_rows.stats.blocks_skipped_limit, 8);
+
+    let no_matches = db
+        .select("SELECT COUNT(*) FROM s WHERE value < 0 GROUP BY time_bucket(8)")
+        .unwrap();
+    assert!(matches!(no_matches.rows, SelectRows::Buckets { rows, .. } if rows.is_empty()));
+    assert_eq!(no_matches.stats.blocks_decoded, 0);
+    assert_eq!(no_matches.stats.blocks_skipped_value, 8);
+}
+
+#[test]
+fn select_buckets_boolean_utc_filters_prove_which_blocks_can_fold() {
+    let mut db = Db::with_block_size(4);
+    let values = [
+        2.0, 2.0, 2.0, 2.0, // All match the timestamp branch.
+        1.0, 3.0, 5.0, 11.0, // Neither branch covers this block.
+        10.0, 12.0, 14.0, 16.0, // All match the value branch.
+        2.0, 2.0, 2.0, 2.0, // Neither branch matches.
+        1.0, 2.0, 20.0, 4.0, // One value matches.
+    ];
+    let points: Vec<_> = (-12..)
+        .zip(values)
+        .map(|(ts, v)| Point::new(ts, v))
+        .collect();
+    db.write_many("s", &points).unwrap();
+
+    let result = db
+        .select(
+            "SELECT AVG(value) FROM s
+             WHERE (timestamp <= '1969-12-31T23:59:59.993Z' OR value >= 10)
+             GROUP BY time_bucket(4)",
+        )
+        .unwrap();
+    assert!(matches!(
+        result.rows,
+        SelectRows::Buckets { rows, .. } if rows == [
+            (-12, SelectValue::Number(2.0)),
+            (-8, SelectValue::Number(5.0)),
+            (-4, SelectValue::Number(13.0)),
+            (4, SelectValue::Number(20.0)),
+        ]
+    ));
+    assert_eq!(result.stats.fast_blocks, 2);
+    assert_eq!(result.stats.blocks_decoded, 2);
+    assert_eq!(result.stats.blocks_skipped_value, 1);
+
+    let first = db
+        .select(
+            "SELECT COUNT(*) FROM s
+             WHERE timestamp <= '1969-12-31T23:59:59.991Z'
+                OR timestamp >= '1970-01-01T00:00:00.004Z'
+             GROUP BY time_bucket(4) LIMIT 1",
+        )
+        .unwrap();
+    assert!(matches!(
+        first.rows,
+        SelectRows::Buckets { rows, .. } if rows == [(-12, SelectValue::Count(4))]
+    ));
+    assert_eq!(first.stats.fast_blocks, 1);
+    assert_eq!(first.stats.blocks_decoded, 0);
+    assert_eq!(first.stats.blocks_skipped_limit, 4);
+}
+
+#[test]
+fn select_buckets_empty_nonfinite_and_timestamp_extremes() {
+    let mut db = Db::with_block_size(2);
+    db.write_many(
+        "s",
+        &[
+            Point::new(i64::MIN, 7.0),
+            Point::new(i64::MIN + 1, 9.0),
+            Point::new(-12, f64::NAN),
+            Point::new(-11, f64::NAN),
+            Point::new(2, f64::INFINITY),
+            Point::new(3, f64::NEG_INFINITY),
+            Point::new(i64::MAX, 1.0),
+        ],
+    )
+    .unwrap();
+    db.write("empty", 0, 0.0).unwrap();
+    db.delete_range("empty", 0, 0).unwrap();
+
+    let average = db
+        .select("SELECT AVG(value) FROM s GROUP BY time_bucket(10)")
+        .unwrap();
+    let SelectRows::Buckets { rows, .. } = average.rows else {
+        panic!("expected bucket rows");
+    };
+    assert_eq!(
+        rows[..2],
+        [
+            (i64::MIN, SelectValue::Number(8.0)),
+            (-20, SelectValue::Null)
+        ]
+    );
+    assert!(matches!(rows[2], (0, SelectValue::Number(v)) if v.is_nan()));
+    assert_eq!(
+        rows[3],
+        (9_223_372_036_854_775_800, SelectValue::Number(1.0))
+    );
+
+    let wide = db
+        .select("SELECT COUNT(*) FROM s GROUP BY time_bucket(9223372036854775807)")
+        .unwrap();
+    assert!(matches!(
+        wide.rows,
+        SelectRows::Buckets { rows, .. } if rows == [
+            (i64::MIN, SelectValue::Count(1)),
+            (-i64::MAX, SelectValue::Count(3)),
+            (0, SelectValue::Count(2)),
+            (i64::MAX, SelectValue::Count(1)),
+        ]
+    ));
+
+    let empty = db
+        .select("SELECT SUM(value) FROM empty GROUP BY time_bucket(10)")
+        .unwrap();
+    assert!(matches!(empty.rows, SelectRows::Buckets { rows, .. } if rows.is_empty()));
+    assert!(matches!(
+        db.select("SELECT COUNT(*) FROM missing GROUP BY time_bucket(10) LIMIT 0"),
+        Err(Error::UnknownSeries(s)) if s == "missing"
+    ));
+
+    // Downsampling omits the NULL bucket and keeps the arithmetic NaN bucket.
+    let legacy = db
+        .downsample_with_limit("s", -12, i64::MAX, 10, Agg::Avg, 1)
+        .unwrap();
+    assert_eq!(legacy.points.len(), 1);
+    assert_eq!(legacy.points[0].ts, 0);
+    assert!(legacy.points[0].value.is_nan());
+}
+
+#[test]
+fn select_buckets_reject_invalid_grouping() {
+    let mut db = Db::new();
+    db.write("s", 0, 0.0).unwrap();
+    for sql in [
+        "SELECT * FROM s GROUP BY time_bucket(10)",
+        "SELECT timestamp, value FROM s GROUP BY time_bucket(10)",
+        "SELECT AVG(value) FROM s GROUP time_bucket(10)",
+        "SELECT AVG(value) FROM s GROUP BY timestamp",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket 10",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket()",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(0)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(-10)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10.5)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(1e2)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(9223372036854775808)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10), timestamp",
+        "SELECT AVG(value) FROM s LIMIT 1 GROUP BY time_bucket(10)",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10) WHERE value > 0",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10) ORDER BY timestamp",
+    ] {
+        assert!(
+            matches!(db.select(sql), Err(Error::InvalidInput(_))),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "release query microbenchmark"]
+fn select_bucket_query_benchmark() {
+    use std::hint::black_box;
+
+    fn group_cpu_points(points: &[Point], width: i64, limit: usize) -> Vec<(i64, SelectValue)> {
+        points
+            .chunk_by(|a, b| a.ts.div_euclid(width) == b.ts.div_euclid(width))
+            .take(limit)
+            .map(|bucket| {
+                let ts = bucket[0].ts.div_euclid(width) * width;
+                let sum = bucket.iter().map(|p| p.value).sum::<f64>();
+                (ts, SelectValue::Number(sum / bucket.len() as f64))
+            })
+            .collect()
+    }
+
+    let mut db = Db::new();
+    db.write_many("cpu", &generate(Pattern::Cpu, 131_072, 0, 1))
+        .unwrap();
+    let aligned = "SELECT AVG(value) FROM cpu GROUP BY time_bucket(4096)";
+    let limited = "SELECT AVG(value) FROM cpu GROUP BY time_bucket(4096) LIMIT 4";
+    let filtered = "SELECT AVG(value) FROM cpu WHERE timestamp >= 20001 AND timestamp <= 49995
+                    AND value > 55 GROUP BY time_bucket(1000)";
+    let all_points = Query::new("cpu", 0, 131_071);
+    let filtered_points = Query::new("cpu", 20_001, 49_995).filter(Predicate::Gt(55.0));
+
+    let materialize = |q: &Query, width, limit| {
+        let points = db.query(black_box(q)).unwrap().points;
+        group_cpu_points(&points, width, limit)
+    };
+    for (sql, q, width, limit) in [
+        (aligned, &all_points, 4096, usize::MAX),
+        (limited, &all_points, 4096, 4),
+        (filtered, &filtered_points, 1000, usize::MAX),
+    ] {
+        let result = db.select(sql).unwrap();
+        let SelectRows::Buckets { rows, .. } = result.rows else {
+            panic!("expected bucket rows");
+        };
+        let expected = materialize(q, width, limit);
+        assert_eq!(rows.len(), expected.len());
+        for ((ts, value), (expected_ts, expected_value)) in rows.iter().zip(expected) {
+            assert_eq!(*ts, expected_ts);
+            assert!(matches!((value, expected_value),
+                    (SelectValue::Number(v), SelectValue::Number(e)) if (v - e).abs() < 1e-10));
+        }
+        println!(
+            "{} rows, {} metadata blocks, {} decoded, {} skipped by limit",
+            rows.len(),
+            result.stats.fast_blocks,
+            result.stats.blocks_decoded,
+            result.stats.blocks_skipped_limit
+        );
+    }
+    let stats = db.select(limited).unwrap().stats;
+    assert_eq!(
+        (
+            stats.fast_blocks,
+            stats.blocks_decoded,
+            stats.blocks_skipped_limit
+        ),
+        (16, 0, 112)
+    );
+
+    measure_query("downsample aligned average", 1500, || {
+        db.downsample(black_box("cpu"), 0, 131_071, 4096, Agg::Avg)
+            .unwrap()
+    });
+    measure_query("SELECT aligned average", 1500, || {
+        db.select(black_box(aligned)).unwrap()
+    });
+    measure_query("query and group aligned average", 30, || {
+        materialize(&all_points, 4096, usize::MAX)
+    });
+    measure_query("SELECT aligned average LIMIT 4", 1500, || {
+        db.select(black_box(limited)).unwrap()
+    });
+    measure_query("query and group aligned average LIMIT 4", 30, || {
+        materialize(&all_points, 4096, 4)
+    });
+    measure_query("SELECT filtered unaligned average", 100, || {
+        db.select(black_box(filtered)).unwrap()
+    });
+    measure_query("query and group filtered unaligned average", 100, || {
+        materialize(&filtered_points, 1000, usize::MAX)
+    });
+}
+
+#[test]
+fn select_buckets_cli_formats_timestamps_and_typed_values() {
+    let dir = TempDir::new("select-buckets");
+    let path = dir.p("select.shrunk");
+    let mut db = Db::new();
+    db.write_many(
+        "s",
+        &[
+            Point::new(-1, f64::NAN),
+            Point::new(0, f64::INFINITY),
+            Point::new(1, f64::NEG_INFINITY),
+        ],
+    )
+    .unwrap();
+    db.save(&path).unwrap();
+    let run = |sql: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_shrunk"))
+            .arg("select")
+            .arg(&path)
+            .arg(sql)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    let sql = "SELECT AVG(value) FROM s GROUP BY time_bucket(10)";
+    let out = run(sql, &["--csv", "--explain"]);
+    assert_eq!(out.stdout, b"timestamp,avg(value)\n-10,null\n0,NaN\n");
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("blocks: 1 total"));
+    assert_eq!(run(sql, &[]).stdout, b"-10 null\n0 NaN\n");
+    let count = run(
+        "SELECT COUNT(*) FROM s GROUP BY time_bucket(10)",
+        &["--csv"],
+    );
+    assert_eq!(count.stdout, b"timestamp,count(*)\n-10,1\n0,2\n");
+    let empty = run(&format!("{sql} LIMIT 0"), &["--csv"]);
+    assert_eq!(empty.stdout, b"timestamp,avg(value)\n");
 }
 
 #[test]

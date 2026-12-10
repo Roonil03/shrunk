@@ -1,5 +1,7 @@
 //! Parser and execution for the read-only SELECT grammar.
 
+use std::fmt;
+
 use crate::block::Block;
 use crate::db::ScanRange;
 use crate::{Agg, Db, Error, Point, Predicate, QueryStats, Result};
@@ -27,9 +29,14 @@ pub enum SelectRows {
         /// `None` means LIMIT 0. A NULL result is represented by `Some(SelectValue::Null)`.
         value: Option<SelectValue>,
     },
+    /// A bucket start timestamp and aggregate value for each group, in timestamp order.
+    Buckets {
+        function: Agg,
+        rows: Vec<(i64, SelectValue)>,
+    },
 }
 
-/// The cell in a single-row aggregate result.
+/// The value in an aggregate result, including a bucket aggregate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SelectValue {
     Count(u64),
@@ -37,25 +44,51 @@ pub enum SelectValue {
     Null,
 }
 
+impl SelectValue {
+    fn from_aggregate(function: Agg, value: Option<f64>) -> Self {
+        if function == Agg::Count {
+            // The database's block budget keeps total points below f64's
+            // exact integer limit.
+            Self::Count(value.unwrap_or(0.0) as u64)
+        } else {
+            value.map_or(Self::Null, Self::Number)
+        }
+    }
+}
+
+impl fmt::Display for SelectValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Count(v) => v.fmt(f),
+            Self::Number(v) => v.fmt(f),
+            Self::Null => f.write_str("null"),
+        }
+    }
+}
+
 impl Db {
     /// Executes a read-only SELECT over one series.
     ///
     /// Project `*`, `timestamp`, `value`, both columns, or a single aggregate
     /// (`COUNT(*)` or `SUM`, `MIN`, `MAX`, `AVG` of `value`). After
-    /// `FROM series`, add optional `WHERE` comparisons joined with `AND` or `OR`,
-    /// `ORDER BY timestamp [ASC|DESC]` for point rows, and `LIMIT n`.
-    /// `AND` binds before `OR`. Parentheses override that precedence.
-    /// Compare timestamps with signed i64 Unix milliseconds or single-quoted UTC
+    /// `FROM series`, add optional `WHERE` comparisons joined with `AND` or `OR`.
+    /// `AND` binds before `OR`. Parentheses override that precedence. Compare
+    /// timestamps with signed i64 Unix milliseconds or single-quoted UTC
     /// literals like `'2023-11-14T22:13:20.001Z'`. UTC literals use Gregorian dates
     /// in years 0001 through 9999 and allow either zero or three fractional digits.
-    /// Output timestamps are signed i64 milliseconds. Point order defaults to ascending.
+    ///
+    /// Use `GROUP BY time_bucket(width_ms)` for aggregates or
+    /// `ORDER BY timestamp [ASC|DESC]` for point rows. A final `LIMIT n` caps
+    /// emitted rows. Grouped rows carry each nonempty bucket's start timestamp
+    /// in ascending order. Point rows also default to ascending order.
+    /// Output timestamps are signed i64 milliseconds.
     ///
     /// # Errors
     ///
     /// Returns an error on unsupported syntax, unknown series, corrupt data, or
-    /// a point result that exceeds the query point budget. Statements can be up
-    /// to 64 KiB long and contain up to 64 comparisons and 32 levels of
-    /// nested WHERE parentheses.
+    /// a result that exceeds the query row budget. Statements can be up to
+    /// 64 KiB long and contain up to 64 comparisons and 32 levels of nested
+    /// WHERE parentheses.
     pub fn select(&self, sql: &str) -> Result<SelectResult> {
         if sql.len() > MAX_SELECT_BYTES {
             return Err(Error::Limit("SELECT statement exceeds 64 KiB".into()));
@@ -90,17 +123,22 @@ impl Db {
                 (SelectRows::ValueTimestamp(rows), stats)
             }
             Projection::Aggregate(function) => {
-                let result = self.aggregate_scan(series, range, function, limit == Some(0))?;
-                let value = if limit == Some(0) {
-                    None
-                } else if function == Agg::Count {
-                    // The database's block budget keeps total points below f64's
-                    // exact integer limit.
-                    Some(SelectValue::Count(result.value.unwrap_or(0.0) as u64))
+                if let Some(width) = query.bucket_width {
+                    let (rows, stats) = self.aggregate_buckets(
+                        series,
+                        range,
+                        width,
+                        function,
+                        limit.unwrap_or(usize::MAX),
+                        |ts, value| Some((ts, SelectValue::from_aggregate(function, value))),
+                    )?;
+                    (SelectRows::Buckets { function, rows }, stats)
                 } else {
-                    Some(result.value.map_or(SelectValue::Null, SelectValue::Number))
-                };
-                (SelectRows::Aggregate { function, value }, result.stats)
+                    let result = self.aggregate_scan(series, range, function, limit == Some(0))?;
+                    let value = (limit != Some(0))
+                        .then(|| SelectValue::from_aggregate(function, result.value));
+                    (SelectRows::Aggregate { function, value }, result.stats)
+                }
             }
         };
         Ok(SelectResult { rows, stats })
@@ -124,6 +162,7 @@ struct Select {
     excluded: Vec<i64>,
     residual: Vec<WhereExpr>,
     descending: bool,
+    bucket_width: Option<i64>,
     limit: Option<usize>,
 }
 
@@ -358,12 +397,29 @@ impl<'a> Parser<'a> {
             excluded: Vec::new(),
             residual: Vec::new(),
             descending: false,
+            bucket_width: None,
             limit: None,
         };
         if self.take_keyword("WHERE") {
             query.filter(self.where_or(0)?);
             query.excluded.sort_unstable();
             query.excluded.dedup();
+        }
+        if self.take_keyword("GROUP") {
+            if !matches!(query.projection, Projection::Aggregate(_)) {
+                return Err(self.error("GROUP BY time_bucket requires an aggregate projection"));
+            }
+            self.keyword("BY")?;
+            self.keyword("time_bucket")?;
+            self.symbol("(")?;
+            let width = self
+                .number()
+                .parse::<i64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| self.error("expected a positive 64-bit integer bucket width"))?;
+            self.symbol(")")?;
+            query.bucket_width = Some(width);
         }
         if self.take_keyword("ORDER") {
             if matches!(query.projection, Projection::Aggregate(_)) {
