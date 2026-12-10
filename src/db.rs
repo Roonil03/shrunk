@@ -251,6 +251,35 @@ impl<'a> Query<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ScanRange<'a> {
+    pub start: i64,
+    pub end: i64,
+    pub predicates: &'a [Predicate],
+    // Sorted timestamp exclusions from comparisons such as timestamp <> 10.
+    pub excluded: &'a [i64],
+    pub descending: bool,
+}
+
+impl<'a> ScanRange<'a> {
+    fn new(start: i64, end: i64, predicates: &'a [Predicate]) -> Self {
+        Self {
+            start,
+            end,
+            predicates,
+            excluded: &[],
+            descending: false,
+        }
+    }
+
+    fn covers(self, b: &Block) -> bool {
+        let first = self.excluded.partition_point(|ts| *ts < b.t_min);
+        self.start <= b.t_min
+            && b.t_max <= self.end
+            && self.excluded.get(first).is_none_or(|ts| *ts > b.t_max)
+    }
+}
+
 #[derive(Debug)]
 pub struct QueryResult {
     pub points: Vec<Point>,
@@ -359,19 +388,27 @@ impl Series {
         self.blocks.iter().map(|b| u64::from(b.count)).sum::<u64>() + self.pending.len() as u64
     }
 
-    fn scan(
+    fn scan<F>(
         &self,
-        start: i64,
-        end: i64,
-        pred: Option<Predicate>,
+        range: ScanRange<'_>,
         limit_zero: bool,
-        mut visit: impl FnMut(Option<&Block>, Option<Point>) -> Result<bool>,
-    ) -> Result<(QueryStats, bool)> {
+        mut visit: F,
+    ) -> Result<(QueryStats, bool)>
+    where
+        F: FnMut(Option<&Block>, Option<Point>) -> Result<bool>,
+    {
         let mut st = QueryStats {
             blocks_total: self.blocks.len(),
             pending_points: self.pending.len(),
             ..Default::default()
         };
+        let ScanRange {
+            start,
+            end,
+            descending,
+            predicates,
+            ..
+        } = range;
         if limit_zero || start > end {
             if limit_zero {
                 st.blocks_skipped_limit = st.blocks_total;
@@ -380,12 +417,25 @@ impl Series {
             }
             return Ok((st, limit_zero));
         }
-        let first = self.blocks.partition_point(|b| b.t_max < start);
-        st.blocks_skipped_time = first;
-        let mut stopped = false;
-        for (i, b) in self.blocks.iter().enumerate().skip(first) {
-            if b.t_min > end {
-                st.blocks_skipped_time += self.blocks.len() - i;
+        let candidates = if descending {
+            &self.blocks[..self.blocks.partition_point(|b| b.t_min <= end)]
+        } else {
+            &self.blocks[self.blocks.partition_point(|b| b.t_max < start)..]
+        };
+        st.blocks_skipped_time = st.blocks_total - candidates.len();
+        let scan_pending = |visit: &mut F| {
+            let pending = self.pending_from(start);
+            let points = &pending[..pending.partition_point(|p| p.ts <= end)];
+            scan_points(points.iter().copied(), range, |p| visit(None, Some(p)))
+        };
+        let mut stopped = descending && scan_pending(&mut visit)?;
+        let mut blocks = candidates.iter();
+        while !stopped {
+            let Some(b) = next_in_order(&mut blocks, descending) else {
+                break;
+            };
+            if b.t_min > end || b.t_max < start {
+                st.blocks_skipped_time += blocks.len() + 1;
                 break;
             }
             st.blocks_visited += 1;
@@ -393,7 +443,7 @@ impl Series {
                 st.fast_blocks += 1;
                 continue;
             }
-            if pred.is_some_and(|p| !p.may_match(b)) {
+            if predicates.iter().any(|p| !p.may_match(b)) {
                 st.blocks_skipped_value += 1;
                 continue;
             }
@@ -401,36 +451,42 @@ impl Series {
             st.blocks_decoded += 1;
             st.points_decoded += pts.len();
             st.bytes_decoded += b.payload.len();
-            for p in pts {
-                if p.ts >= start
-                    && p.ts <= end
-                    && pred.is_none_or(|pr| pr.matches(p.value))
-                    && visit(None, Some(p))?
-                {
-                    stopped = true;
-                    break;
-                }
-            }
-            if stopped {
-                break;
-            }
+            stopped = scan_points(pts.into_iter(), range, |p| visit(None, Some(p)))?;
         }
-        if !stopped {
-            for &p in self.pending_from(start) {
-                if p.ts > end {
-                    break;
-                }
-                if pred.is_none_or(|pr| pr.matches(p.value)) && visit(None, Some(p))? {
-                    stopped = true;
-                    break;
-                }
-            }
+        if !stopped && !descending {
+            stopped = scan_pending(&mut visit)?;
         }
         st.blocks_skipped_limit = st
             .blocks_total
             .saturating_sub(st.blocks_visited + st.blocks_skipped_time);
         Ok((st, stopped))
     }
+}
+
+fn next_in_order<I: DoubleEndedIterator>(iter: &mut I, descending: bool) -> Option<I::Item> {
+    if descending {
+        iter.next_back()
+    } else {
+        iter.next()
+    }
+}
+
+fn scan_points(
+    mut points: impl DoubleEndedIterator<Item = Point>,
+    range: ScanRange<'_>,
+    mut visit: impl FnMut(Point) -> Result<bool>,
+) -> Result<bool> {
+    while let Some(p) = next_in_order(&mut points, range.descending) {
+        if p.ts >= range.start
+            && p.ts <= range.end
+            && range.excluded.binary_search(&p.ts).is_err()
+            && range.predicates.iter().all(|pr| pr.matches(p.value))
+            && visit(p)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Debug)]
@@ -596,15 +652,27 @@ impl Db {
     }
 
     pub fn query(&self, q: &Query) -> Result<QueryResult> {
-        let s = self.get_series(q.series)?;
-        let limit = q.limit.unwrap_or(usize::MAX);
+        let range = ScanRange::new(q.start, q.end, q.predicate.as_slice());
+        let (points, stats) = self.query_projected(q.series, range, q.limit, |p| p)?;
+        Ok(QueryResult { points, stats })
+    }
+
+    pub(crate) fn query_projected<T>(
+        &self,
+        series: &str,
+        range: ScanRange<'_>,
+        limit: Option<usize>,
+        project: impl Fn(Point) -> T,
+    ) -> Result<(Vec<T>, QueryStats)> {
+        let s = self.get_series(series)?;
+        let limit = limit.unwrap_or(usize::MAX);
         let mut out = Vec::new();
-        let (stats, _) = s.scan(q.start, q.end, q.predicate, limit == 0, |_, pt| {
+        let (stats, _) = s.scan(range, limit == 0, |_, pt| {
             let Some(p) = pt else { return Ok(false) };
-            push_limited(&mut out, p)?;
+            push_limited(&mut out, project(p))?;
             Ok(out.len() >= limit)
         })?;
-        Ok(QueryResult { points: out, stats })
+        Ok((out, stats))
     }
 
     pub fn aggregate(
@@ -615,10 +683,33 @@ impl Db {
         agg: Agg,
         pred: Option<Predicate>,
     ) -> Result<AggResult> {
+        self.aggregate_scan(
+            series,
+            ScanRange::new(start, end, pred.as_slice()),
+            agg,
+            false,
+        )
+    }
+
+    pub(crate) fn aggregate_scan(
+        &self,
+        series: &str,
+        range: ScanRange<'_>,
+        agg: Agg,
+        limit_zero: bool,
+    ) -> Result<AggResult> {
         let s = self.get_series(series)?;
+        let predicates = range.predicates;
         let mut acc = AggAcc::default();
         #[cfg(all(unix, feature = "experimental-parallel-aggregate"))]
-        if let Some(pr) = pred.filter(|_| start <= end) {
+        let (start, end) = (range.start, range.end);
+        #[cfg(all(unix, feature = "experimental-parallel-aggregate"))]
+        let parallel_pred = match predicates {
+            [pr] if start <= end && range.excluded.is_empty() && !limit_zero => Some(*pr),
+            _ => None,
+        };
+        #[cfg(all(unix, feature = "experimental-parallel-aggregate"))]
+        if let Some(pr) = parallel_pred {
             let first = s.blocks.partition_point(|b| b.t_max < start);
             if let Some(mut st) =
                 aggregate_parallel::try_fold(&s.blocks[first..], start, end, pr, |p| {
@@ -638,16 +729,14 @@ impl Db {
                 });
             }
         }
-        let (mut stats, _) = s.scan(start, end, pred, false, |blk, pt| {
+        let (stats, _) = s.scan(range, limit_zero, |blk, pt| {
             if let Some(b) = blk {
-                Ok(pred.is_none() && b.t_min >= start && b.t_max <= end && acc.fold_block(agg, b))
+                Ok(predicates.is_empty() && range.covers(b) && acc.fold_block(agg, b))
             } else {
                 acc.fold(agg, pt.unwrap().value);
                 Ok(false)
             }
         })?;
-        stats.blocks_skipped_time = stats.blocks_total.saturating_sub(stats.blocks_visited);
-        stats.blocks_skipped_limit = 0;
         Ok(AggResult {
             value: acc.finish(agg),
             stats,
@@ -711,7 +800,8 @@ impl Db {
             cur.get_or_insert_with(|| (st, AggAcc::default()));
             Ok(())
         };
-        let (stats, mut stopped) = s.scan(start, end, None, limit == 0, |blk, pt| {
+        let range = ScanRange::new(start, end, &[]);
+        let (stats, mut stopped) = s.scan(range, limit == 0, |blk, pt| {
             if let Some(b) = blk {
                 let ok = pts.len() < limit
                     && b.t_min >= start
@@ -1104,7 +1194,7 @@ fn del_series(orig: &Series, start: i64, end: i64, bs: usize) -> Result<(Series,
     Ok((rep, res))
 }
 
-fn push_limited(out: &mut Vec<Point>, p: Point) -> Result<()> {
+fn push_limited<T>(out: &mut Vec<T>, p: T) -> Result<()> {
     if out.len() >= MAX_QUERY_POINTS {
         return Err(Error::Limit("query point limit exceeded".into()));
     }

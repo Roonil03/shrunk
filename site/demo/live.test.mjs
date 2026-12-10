@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { encodeBatch } from './codec.mjs';
-import { fetchReadings, liveSnapshot } from './live.mjs';
+import { fetchReadings, liveSnapshot, maxFeedBytes } from './live.mjs';
 
 const now = Date.parse('2026-01-03T12:00:00Z');
 const minute = 60_000;
@@ -25,6 +25,15 @@ test('feed selects and orders fresh long-band observations and overlaps a missed
   assert.match(urls[0], /6-hour\.json$/);
   assert.match(urls[1], /3-day\.json$/);
   await assert.rejects(fetchReadings(null, now, async () => new Response('', { status: 503 })));
+});
+
+test('feed rejects responses beyond the byte budget before parsing', async () => {
+  await assert.rejects(fetchReadings(null, now, async () => new Response('x'.repeat(maxFeedBytes + 1))),
+    /NOAA observations too large/);
+  // A declared Content-Length beyond the budget rejects without reading the body.
+  await assert.rejects(fetchReadings(null, now, async () => ({
+    ok: true, headers: { get: name => (name === 'content-length' ? String(maxFeedBytes + 1) : null) },
+  })), /NOAA observations too large/);
 });
 
 test('refresh fills the original tail and stores subsequent observations in order', async () => {
