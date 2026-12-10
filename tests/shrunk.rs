@@ -383,6 +383,95 @@ fn select_timestamp_bounds_aggregate_semantics_and_syntax_errors() {
 }
 
 #[test]
+fn select_utc_timestamps_match_epoch_milliseconds() {
+    let cases = [
+        ("0001-01-01T00:00:00Z", -62_135_596_800_000),
+        ("1582-10-10T00:00:00Z", -12_219_724_800_000),
+        ("1600-02-29T00:00:00Z", -11_670_998_400_000),
+        ("1900-03-01T00:00:00Z", -2_203_891_200_000),
+        ("1969-12-31T23:59:59.999Z", -1),
+        ("1970-01-01T00:00:00Z", 0),
+        ("1970-01-01T00:00:00.001Z", 1),
+        ("2000-02-29T12:34:56.789Z", 951_827_696_789),
+        ("2023-11-14T22:13:20Z", 1_700_000_000_000),
+        ("9999-12-31T23:59:59.999Z", 253_402_300_799_999),
+    ];
+    let mut db = Db::with_block_size(2);
+    let points: Vec<_> = cases.iter().map(|&(_, ts)| Point::new(ts, 0.0)).collect();
+    db.write_many("edge", &points).unwrap();
+    for (literal, ts) in cases {
+        let sql = format!("SELECT timestamp FROM edge WHERE timestamp = '{literal}'");
+        let result = db.select(&sql).unwrap();
+        assert!(
+            matches!(&result.rows, SelectRows::Timestamp(rows) if rows == &[ts]),
+            "{sql}: {:?}",
+            result.rows
+        );
+    }
+
+    let result = db
+        .select(
+            "SELECT timestamp FROM edge WHERE timestamp >= '1969-12-31T23:59:59.999Z'
+             AND timestamp <= 1 AND timestamp <> '1970-01-01T00:00:00Z' ORDER BY timestamp DESC",
+        )
+        .unwrap();
+    assert!(matches!(result.rows, SelectRows::Timestamp(rows) if rows == [1, -1]));
+}
+
+#[test]
+fn select_rejects_malformed_utc_timestamps() {
+    let mut db = Db::new();
+    db.write("edge", 0, 1.0).unwrap();
+    for literal in [
+        "''",
+        "'0'",
+        "1970-01-01T00:00:00Z",
+        "\"1970-01-01T00:00:00Z\"",
+        "'1970-01-01T00:00:00Z",
+        "'1970-01-01T00:00:00Z''",
+        "' 1970-01-01T00:00:00Z'",
+        "'1970-01-01T00:00:00Z '",
+        "'1970-01-01'",
+        "'1970-01-01T00:00:00'",
+        "'1970-01-01 00:00:00Z'",
+        "'1970-01-01t00:00:00Z'",
+        "'1970-01-01T00:00:00z'",
+        "'1970-01-01T00:00:00+00:00'",
+        "'1970-01-01T00:00:00-01:00'",
+        "'1970-01-01T00:00:00.Z'",
+        "'1970-01-01T00:00:00.1Z'",
+        "'1970-01-01T00:00:00.12Z'",
+        "'1970-01-01T00:00:00.1234Z'",
+        "'1970-01-01T00:00:00.1éZ'",
+        "'1970-01-01Té:00:00Z'",
+        "'0000-01-01T00:00:00Z'",
+        "'10000-01-01T00:00:00Z'",
+        "'1970-1-01T00:00:00Z'",
+        "'1970-00-01T00:00:00Z'",
+        "'1970-13-01T00:00:00Z'",
+        "'1970-01-00T00:00:00Z'",
+        "'1970-01-32T00:00:00Z'",
+        "'1970-04-31T00:00:00Z'",
+        "'1900-02-29T00:00:00Z'",
+        "'2000-02-30T00:00:00Z'",
+        "'2023-02-29T00:00:00Z'",
+        "'1970-01-01T24:00:00Z'",
+        "'1970-01-01T00:60:00Z'",
+        "'2016-12-31T23:59:60Z'",
+    ] {
+        let sql = format!("SELECT * FROM edge WHERE timestamp = {literal}");
+        assert!(
+            matches!(db.select(&sql), Err(Error::InvalidInput(_))),
+            "{sql}"
+        );
+    }
+    assert!(matches!(
+        db.select("SELECT * FROM edge WHERE value = '1970-01-01T00:00:00Z'"),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn select_limits_statement_bytes_and_comparisons() {
     let mut db = Db::new();
     db.write("s", 0, 1.0).unwrap();

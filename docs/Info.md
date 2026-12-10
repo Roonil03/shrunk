@@ -88,6 +88,13 @@ CLI example above. It can project timestamp and value columns or return a
 single aggregate. Use `WHERE` to combine comparisons with `AND`, and
 `ORDER BY timestamp DESC LIMIT n` to find the latest matching points.
 
+Timestamp comparisons accept signed 64-bit Unix milliseconds or single-quoted
+UTC literals such as `'2023-11-14T22:13:20Z'` and `'2023-11-14T22:13:20.001Z'`.
+Use `YYYY-MM-DDTHH:MM:SS[.mmm]Z` with uppercase `T` and `Z`. Dates follow the
+Gregorian calendar extended to years 0001 through 9999. If present, the
+fraction contains exactly three digits. UTC offsets and leap seconds are
+rejected. Returned timestamps are always integer milliseconds.
+
 The statement may be up to 64 KiB with up to 64 comparisons. `LIMIT 0`
 returns zero rows. Rows use space-separated columns by default. `--csv`
 adds a header and uses commas, and `--explain` writes query statistics to
