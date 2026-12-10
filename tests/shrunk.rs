@@ -1683,6 +1683,7 @@ fn select_explain_shares_validation_and_escapes_series_names() {
 
 #[test]
 fn select_explain_cli_never_opens_or_creates_database() {
+    let _guard = WAL_REOPEN.read().unwrap();
     let dir = TempDir::new("select-explain");
     let path = dir.p("metrics.db");
     let wal = dir.p("metrics.db.wal");
