@@ -201,6 +201,12 @@ statement needs an explicit `LIMIT` from 0 to 100,000. An ungrouped aggregate
 returns one row, or zero rows with `LIMIT 0`. Statements can be at most 64 KiB
 long and contain up to 64 comparisons. See the [SELECT grammar](Info.md#select).
 
+`SELECT * FROM left LEFT JOIN right USING (timestamp)` aligns two series on
+exact timestamps. It requires a `LIMIT` from 0 to 4,096 and accepts timestamp-only
+filters. A join returns HTTP 413 with `limit_exceeded` if its filtered right scan
+would consider more than 4,096 points in the emitted left timestamp span.
+See [timestamp alignment](Info.md#aligning-two-series-by-timestamp) for pagination.
+
 ```sh
 curl --fail-with-body http://127.0.0.1:8080/v1/select \
   -H "Authorization: Bearer $SHRUNK_TOKEN" \
@@ -224,6 +230,8 @@ Timestamps and counts are JSON integers. A finite real cell is a JSON number,
 including `-0.0`. SQL `NULL` is JSON `null`. A non-finite cell from imported
 data or aggregate arithmetic is the string `"NaN"`, `"inf"`, or `"-inf"`.
 `stats` has the same block, point, and byte counters as `/v1/query`.
+An aligned result has `timestamp`, `left_value`, and `right_value` columns,
+a JSON `null` for a missing right match, and statistics summed across both scans.
 
 Send `EXPLAIN SELECT ...` in `sql` to receive a JSON object with a `plan` string.
 It uses the same SQL and parameter validation and returns before entering the
@@ -404,7 +412,8 @@ restart persistence, and startup/scheduled wall-clock expiry. Use
 `--scenario base`, `--scenario lifecycle`, `--scenario select`, or
 `--scenario retention` to run one group. The default runs all scenarios on
 separate data volumes. `--scenario select` exercises authenticated SELECT,
-parameter validation, block skipping, and result encoding. `--scenario admission`
+parameter validation, block skipping, result encoding, and timestamp joins.
+`--scenario admission`
 verifies configured socket limits, partial requests, HTTP admission,
 status authentication, and recovery after disconnected clients. Rust tests
 exercise queue/start cancellation races, FIFO/maintenance fairness, adaptive

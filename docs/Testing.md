@@ -212,6 +212,15 @@ to parse, bind, and format EXPLAIN SELECT.
 cargo test --locked --release --test shrunk select_explain_benchmark -- --ignored --nocapture
 ```
 
+The timestamp alignment benchmark joins 65,536 CPU and 524,288 load samples
+with a timestamp window and `LIMIT 128`. It checks the exact match positions
+and reports execution time, time and limit skips, decoded blocks, points, and
+bytes for both sort directions.
+
+```sh
+cargo test --locked --release --test shrunk select_alignment_query_benchmark -- --ignored --nocapture
+```
+
 ## Reproducible compression benchmarks
 
 Build in release mode first:

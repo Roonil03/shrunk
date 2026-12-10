@@ -84,9 +84,10 @@ aggregate states.
 
 ### SELECT
 
-`select` reads one series. Pass the whole statement as one argument, as in the
-CLI example above. It can project timestamp and value columns or return a
-single aggregate, optionally grouped by time. Use `AND` and `OR` in
+Pass the whole `select` statement as one argument, as in the CLI example above.
+From one series it can project timestamp and value columns or return a single
+aggregate, optionally grouped by time. It can also align two series on an exact
+timestamp. Use `AND` and `OR` in
 `WHERE` to combine comparisons.
 `AND` binds more tightly than `OR`. Use parentheses to group expressions and
 `ORDER BY timestamp DESC LIMIT n` to find the latest matching points.
@@ -194,6 +195,37 @@ pages, run them against the same unchanged `Db` handle. Separate CLI calls open
 the database anew. On a changing series, deletions can remove points from later
 pages. New appends can appear on later ascending pages, while a descending
 continuation excludes points newer than its cursor.
+
+#### Aligning two series by timestamp
+
+```sh
+shrunk select /tmp/metrics.db 'SELECT * FROM observed LEFT JOIN baseline USING (timestamp)
+  WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT ?' --params 1700000000000,100 --csv
+```
+
+`SELECT * FROM left LEFT JOIN right USING (timestamp)` returns `timestamp`,
+`left_value`, and `right_value`. Every matching left point produces one row.
+The right value comes from the point with the same timestamp, or is `null` when
+no such point exists. A stored NaN is printed as `NaN`. Use timestamp comparisons
+in `WHERE` and optionally `ORDER BY timestamp ASC` or `DESC`. The default is
+ascending. A join requires `LIMIT` from 0 to 4,096. Both series must exist even
+for `LIMIT 0` or a filter that returns zero rows.
+
+The left scan stops once the page is full. The right scan uses the same
+timestamp filter within the first and last emitted left timestamps, inclusive.
+At most 4,096 right points can pass that scan's filter. The statement fails
+when it reaches the next eligible right point. A narrower time range or
+a smaller left page can help when sparse left points span dense right data.
+Both scans use block time metadata, and the right scan merges matches in
+timestamp order into the bounded left page. Query statistics sum both scans.
+
+Use the last left timestamp as the exclusive cursor for the next page, as for
+a single series. For a consistent view of both series, run every page against
+the same unchanged `Db` handle. The Rust result is `SelectRows::Aligned`.
+Each `AlignedRow` holds the timestamp, the left value, and an `Option<f64>`
+for the right value. An as-of join needs a match direction, a maximum age, and
+scan rules for right points beyond the page bounds, so it calls for separate
+syntax and planning.
 
 ## Library
 
