@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use shrunk::bits::{BitReader, BitWriter};
 use shrunk::gen::{generate, Pattern};
-use shrunk::{Agg, Block, Codec, Db, Error, Point, Predicate, Query, FORMAT_MAGIC, FORMAT_VERSION};
+use shrunk::{
+    Agg, Block, Codec, Db, Error, Point, Predicate, Query, SelectRows, SelectValue, FORMAT_MAGIC,
+    FORMAT_VERSION,
+};
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -149,6 +152,365 @@ fn query_aggregates_predicates_and_fast_blocks() {
         .map(|p| p.value)
         .sum();
     assert!((filt.value.unwrap() - naive).abs() < 1e-9);
+}
+
+#[test]
+fn select_projections_filters_and_order_match_naive_rows() {
+    let mut db = Db::with_block_size(8);
+    let points: Vec<_> = (-20_i64..=20)
+        .map(|ts| {
+            let value = match ts.rem_euclid(7) {
+                0 => f64::NAN,
+                1 => f64::NEG_INFINITY,
+                2 => f64::INFINITY,
+                3 => -0.0,
+                _ => (ts % 5) as f64,
+            };
+            Point::new(ts, value)
+        })
+        .collect();
+    db.write_many("plant \"É\"", &points).unwrap();
+    let matching: Vec<_> = points
+        .iter()
+        .copied()
+        .filter(|p| (-10..=16).contains(&p.ts) && p.ts != 4 && p.value > -3.0 && p.value <= 4.0)
+        .collect();
+    let prefix = r#"FROM "plant ""É""" WHERE timestamp > -11 AND TIMESTAMP <= +16
+        AND timestamp <> 4 AND value > -3e0 AND VALUE <= 4."#;
+    for limit in [0, 1, 5, matching.len(), matching.len() + 1] {
+        for descending in [false, true] {
+            let order = if descending { "DESC" } else { "ASC" };
+            let select = db
+                .select(&format!(
+                    "SeLeCt VaLuE, timestamp {prefix} ORDER BY Timestamp {order} LIMIT {limit};"
+                ))
+                .unwrap();
+            let SelectRows::ValueTimestamp(rows) = select.rows else {
+                panic!("expected value then timestamp columns");
+            };
+            let mut expected = matching.clone();
+            if descending {
+                expected.reverse();
+            }
+            expected.truncate(limit);
+            let actual: Vec<_> = rows.into_iter().map(|(v, ts)| Point::new(ts, v)).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    let name = r#""plant ""É""""#;
+    let select = db.select(&format!("SELECT value FROM {name}")).unwrap();
+    let SelectRows::Value(values) = select.rows else {
+        panic!("expected only values");
+    };
+    assert_eq!(
+        values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        points.iter().map(|p| p.value.to_bits()).collect::<Vec<_>>()
+    );
+    let select = db
+        .select(&format!("SELECT timestamp FROM {name} WHERE value != 0"))
+        .unwrap();
+    let SelectRows::Timestamp(timestamps) = select.rows else {
+        panic!("expected only timestamps");
+    };
+    let expected: Vec<_> = points
+        .iter()
+        .filter(|p| p.value != 0.0)
+        .map(|p| p.ts)
+        .collect();
+    assert_eq!(timestamps, expected);
+}
+
+#[test]
+fn select_reuses_block_skips_and_metadata() {
+    let mut db = Db::with_block_size(8);
+    let points: Vec<_> = (0..65).map(|ts| Point::new(ts, (ts / 8) as f64)).collect();
+    db.write_many("p.a", &points).unwrap();
+    let latest = db
+        .select("SELECT * FROM p.a ORDER BY timestamp DESC LIMIT 1")
+        .unwrap();
+    assert!(matches!(latest.rows, SelectRows::TimestampValue(p) if p == points[64..]));
+    assert_eq!(latest.stats.blocks_decoded, 0);
+    assert_eq!(latest.stats.blocks_skipped_limit, 8);
+
+    let select = db
+        .select(
+            "SELECT * FROM p.a WHERE timestamp >= 8 AND timestamp <= 55 AND value < 4
+             ORDER BY timestamp DESC LIMIT 2",
+        )
+        .unwrap();
+    assert!(matches!(
+        select.rows,
+        SelectRows::TimestampValue(p) if p == vec![points[31],points[30]]
+    ));
+    assert_eq!(select.stats.blocks_skipped_time, 1);
+    assert_eq!(select.stats.blocks_skipped_value, 3);
+    assert_eq!(select.stats.blocks_skipped_limit, 3);
+    assert_eq!(select.stats.blocks_decoded, 1);
+
+    let select = db
+        .select(
+            "SELECT SUM(value) FROM p.a WHERE timestamp >= 8 AND timestamp <= 55 AND timestamp <> 23",
+        )
+        .unwrap();
+    assert!(matches!(
+        select.rows,
+        SelectRows::Aggregate {
+            function: Agg::Sum,
+            value: Some(SelectValue::Number(166.0))
+        }
+    ));
+    assert_eq!(select.stats.blocks_skipped_time, 2);
+    assert_eq!(select.stats.fast_blocks, 5);
+    assert_eq!(select.stats.blocks_decoded, 1);
+
+    let select = db.select("SELECT COUNT(*) FROM p.a LIMIT 0").unwrap();
+    assert!(matches!(
+        select.rows,
+        SelectRows::Aggregate {
+            function: Agg::Count,
+            value: None
+        }
+    ));
+    assert_eq!(select.stats.blocks_skipped_limit, 8);
+    assert_eq!(select.stats.blocks_visited, 0);
+}
+
+#[test]
+fn select_timestamp_bounds_aggregate_semantics_and_syntax_errors() {
+    let mut db = Db::with_block_size(2);
+    let points = [
+        Point::new(i64::MIN, f64::NAN),
+        Point::new(-2, f64::NAN),
+        Point::new(9_007_199_254_740_992, -0.0),
+        Point::new(9_007_199_254_740_993, 0.0),
+        Point::new(i64::MAX, f64::INFINITY),
+    ];
+    db.write_many("edge", &points).unwrap();
+    db.write("empty", 0, 0.0).unwrap();
+    db.delete_range("empty", 0, 0).unwrap();
+    let select = db
+        .select("SELECT * FROM edge WHERE timestamp = 9007199254740993")
+        .unwrap();
+    assert!(matches!(select.rows, SelectRows::TimestampValue(p) if p == points[3..4]));
+    for (sql, value) in [
+        ("COUNT(*) FROM edge", SelectValue::Count(5)),
+        ("COUNT(*) FROM empty", SelectValue::Count(0)),
+        (
+            "COUNT(*) FROM edge WHERE timestamp < -9223372036854775808",
+            SelectValue::Count(0),
+        ),
+        (
+            "COUNT(*) FROM edge WHERE timestamp > 9223372036854775807",
+            SelectValue::Count(0),
+        ),
+        (
+            "COUNT(*) FROM edge WHERE timestamp <= -9223372036854775808",
+            SelectValue::Count(1),
+        ),
+        (
+            "COUNT(*) FROM edge WHERE timestamp >= 9223372036854775807",
+            SelectValue::Count(1),
+        ),
+        (
+            "COUNT(*) FROM edge WHERE timestamp >= -1 AND timestamp <= -2",
+            SelectValue::Count(0),
+        ),
+        ("COUNT(*) FROM edge WHERE value <> 0", SelectValue::Count(3)),
+        (
+            "COUNT(*) FROM edge WHERE value = -0.0",
+            SelectValue::Count(2),
+        ),
+        ("SUM(value) FROM empty", SelectValue::Null),
+        (
+            "SUM(value) FROM edge WHERE timestamp < 0",
+            SelectValue::Number(0.0),
+        ),
+        (
+            "MIN(value) FROM edge WHERE timestamp < 0",
+            SelectValue::Null,
+        ),
+        ("MAX(value) FROM edge", SelectValue::Number(f64::INFINITY)),
+        (
+            "AVG(value) FROM edge WHERE timestamp <= 0",
+            SelectValue::Null,
+        ),
+    ] {
+        let select = db.select(&format!("SELECT {sql}")).unwrap();
+        assert!(
+            matches!(select.rows, SelectRows::Aggregate { value: Some(v), .. } if v == value),
+            "{sql}: {:?}",
+            select.rows,
+        );
+    }
+
+    for sql in [
+        "",
+        "SELECT",
+        "SELECT ts FROM edge",
+        "SELECT timestamp, timestamp FROM edge",
+        "SELECT COUNT(value) FROM edge",
+        "SELECT AVG(*) FROM edge",
+        "SELECT SUM(value), MAX(value) FROM edge",
+        "SELECT * edge",
+        "SELECT * FROM 'edge'",
+        "SELECT * FROM \"unterminated",
+        "SELECT * FROM edge WHERE timestamp < -9223372036854775809",
+        "SELECT * FROM edge WHERE timestamp = 2.0",
+        "SELECT * FROM edge WHERE value = NaN",
+        "SELECT * FROM edge WHERE value = NULL",
+        "SELECT * FROM edge WHERE value = 1e999",
+        "SELECT * FROM edge WHERE value = 1 AND",
+        "SELECT * FROM edge WHERE timestamp => 0",
+        "SELECT * FROM edge WHERE value = 0 OR timestamp = 0",
+        "SELECT * FROM edge ORDER BY value ASC",
+        "SELECT COUNT(*) FROM edge ORDER BY timestamp",
+        "SELECT * FROM edge LIMIT -1",
+        "SELECT * FROM edge LIMIT 184467440737095516160",
+        "SELECT * FROM edge LIMIT 1 ORDER BY timestamp",
+        "SELECT * FROM edge; SELECT * FROM edge",
+        "SELECT * FROM edge -- comment",
+    ] {
+        assert!(
+            matches!(db.select(sql), Err(Error::InvalidInput(_))),
+            "{sql}"
+        );
+    }
+    assert!(matches!(
+        db.select("SELECT * FROM Edge LIMIT 0"),
+        Err(Error::UnknownSeries(s)) if s == "Edge"
+    ));
+}
+
+#[test]
+fn select_limits_statement_bytes_and_comparisons() {
+    let mut db = Db::new();
+    db.write("s", 0, 1.0).unwrap();
+    let mut statement = String::from("SELECT * FROM s");
+    statement.push_str(&" ".repeat(64 * 1024 - statement.len()));
+    assert!(db.select(&statement).is_ok());
+    statement.push(' ');
+    assert!(matches!(db.select(&statement), Err(Error::Limit(_))));
+
+    let comparisons = ["timestamp >= 0", "value > -1"].repeat(32).join(" AND ");
+    let mut statement = format!("SELECT * FROM s WHERE {comparisons}");
+    assert!(db.select(&statement).is_ok());
+    statement.push_str(" AND timestamp <= 9");
+    assert!(matches!(db.select(&statement), Err(Error::Limit(_))));
+}
+
+#[test]
+#[ignore = "release query microbenchmark"]
+fn select_query_benchmark() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn measure<T>(label: &str, iterations: usize, mut run: impl FnMut() -> T) {
+        let mut samples = [0.0; 7];
+        black_box(run());
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                black_box(run());
+            }
+            *sample = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("{label}: {:.3} µs", samples[3]);
+    }
+
+    let mut db = Db::new();
+    let points = generate(Pattern::Cpu, 131_072, 0, 1);
+    db.write_many("cpu", &points).unwrap();
+    let forward = Query::new("cpu", 100_000, 105_000)
+        .filter(Predicate::Gt(55.0))
+        .limit(25);
+    let forward_sql = "SELECT * FROM cpu WHERE timestamp >= 100000 AND timestamp <= 105000
+        AND value > 55 LIMIT 25";
+    let average_sql = "SELECT AVG(value) FROM cpu";
+    let latest_sql = "SELECT * FROM cpu ORDER BY timestamp DESC LIMIT 10";
+    let all = Query::new("cpu", 0, 131_071);
+    let legacy_latest = || {
+        db.query(black_box(&all))
+            .unwrap()
+            .points
+            .into_iter()
+            .rev()
+            .take(10)
+            .collect::<Vec<_>>()
+    };
+
+    let result = db.select(forward_sql).unwrap();
+    assert!(matches!(
+        result.rows,
+        SelectRows::TimestampValue(rows) if rows == db.query(&forward).unwrap().points
+    ));
+    let latest = db.select(latest_sql).unwrap();
+    assert!(matches!(latest.rows, SelectRows::TimestampValue(rows) if rows == legacy_latest()));
+    assert_eq!(
+        (
+            latest.stats.blocks_decoded,
+            latest.stats.blocks_skipped_limit
+        ),
+        (1, 127)
+    );
+    let average = db.select(average_sql).unwrap();
+    assert_eq!(
+        (average.stats.fast_blocks, average.stats.blocks_decoded),
+        (128, 0)
+    );
+    println!("Latest 10 decoded 1 block and skipped 127 by limit");
+    println!("Full SELECT AVG used 128 metadata blocks");
+
+    measure("query forward filter + limit 25", 700, || {
+        db.query(black_box(&forward)).unwrap()
+    });
+    measure("SELECT forward filter + limit 25", 700, || {
+        db.select(black_box(forward_sql)).unwrap()
+    });
+    measure("aggregate full average", 1500, || {
+        db.aggregate(black_box("cpu"), 0, 131_071, Agg::Avg, None)
+            .unwrap()
+    });
+    measure("SELECT full average", 1500, || {
+        db.select(black_box(average_sql)).unwrap()
+    });
+    measure("query full scan then take latest 10", 30, legacy_latest);
+    measure("SELECT latest 10", 700, || {
+        db.select(black_box(latest_sql)).unwrap()
+    });
+}
+
+#[test]
+fn select_cli_csv_and_explain() {
+    let dir = TempDir::new("select");
+    let path = dir.p("select.shrunk");
+    let mut db = Db::with_block_size(2);
+    db.write_many("cpu", &[Point::new(-1, 42.0), Point::new(0, 3.0)])
+        .unwrap();
+    db.save(&path).unwrap();
+    let run = |sql: &str| {
+        Command::new(env!("CARGO_BIN_EXE_shrunk"))
+            .arg("select")
+            .arg(&path)
+            .args([sql, "--csv", "--explain"])
+            .output()
+            .unwrap()
+    };
+    let out = run("SELECT value, timestamp FROM cpu ORDER BY timestamp DESC");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"value,timestamp\n3,0\n42,-1\n");
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("blocks: 1 total"));
+    let out = run("SELECT AVG(value) FROM cpu WHERE timestamp > 0");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"avg(value)\nnull\n");
+    let out = run("SELECT COUNT(*) FROM cpu LIMIT 0");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"count(*)\n");
+    let out = run("SELECT * FROM cpu; DROP TABLE cpu");
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected input after SELECT"));
 }
 
 #[test]
