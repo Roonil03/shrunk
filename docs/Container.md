@@ -4,7 +4,7 @@ The container runs a real shrunk database with an authenticated JSON HTTP API.
 Each successful write is synced to the write-ahead log before the server replies.
 The snapshot and WAL live in `/data`; keep that directory on a persistent volume.
 One service process owns one database. It is a single-node service without TLS,
-replication, SQL, or built-in user accounts.
+replication, or built-in user accounts.
 
 ## Run with Docker
 
@@ -68,7 +68,8 @@ clients. There are no CORS headers or browser credential flows.
 
 All `/v1/*` routes require `Authorization: Bearer <token>`. POST bodies must use
 `Content-Type: application/json`. Timestamps are signed 64-bit integers in
-milliseconds; time bounds are inclusive. Values must be finite JSON numbers.
+milliseconds. The structured routes use inclusive time bounds. Writes and
+value filters require finite JSON numbers.
 
 ```sh
 curl --fail-with-body http://127.0.0.1:8080/v1/write \
@@ -96,6 +97,7 @@ curl --fail-with-body http://127.0.0.1:8080/v1/series \
 | `GET /healthz` | None; no authentication | `{"status":"ok"}` after the database opens |
 | `POST /v1/write` | `series`, `points: [{ts,value}]` | `{"written":N}`; one atomic durable batch |
 | `POST /v1/query` | `series`; optional `from`, `to`, `limit`, `filter` | `points`, `truncated`, compression `stats` |
+| `POST /v1/select` | `sql`, optional numeric `params` array | `columns`, `rows`, compression `stats` |
 | `POST /v1/aggregate` | `series`, `agg`; optional `from`, `to`, `filter` | `value` (or `null`), compression `stats` |
 | `POST /v1/delete` | `series`; at least one of `from`, `to` | `points_deleted`, `blocks_dropped`, `blocks_rewritten` |
 | `POST /v1/delete-series` | `series` | `series_deleted: true`, `points_deleted` |
@@ -107,7 +109,7 @@ curl --fail-with-body http://127.0.0.1:8080/v1/series \
 | `POST /v1/checkpoint` | Optional empty object | `{"checkpointed":true}` |
 
 `agg` is `count`, `sum`, `avg`, `min`, or `max`. A filter contains `op` (`gt`, `ge`,
-`lt`, `le`, `eq`, `ne`) and numeric `value`. Queries default to 1,000 points and
+`lt`, `le`, `eq`, `ne`) and numeric `value`. `/v1/query` defaults to 1,000 points and
 allow at most 100,000. `truncated: true` means more matching points exist. Continue
 with `from` set to the last returned timestamp plus one, retaining the same
 filter and upper bound. A last timestamp of `9223372036854775807` ends pagination.
@@ -180,13 +182,47 @@ explicitly enabled below.
 Existing snapshots created with the CLI/library can be placed in the volume as
 `shrunk.db` together with their `shrunk.db.wal`, if present, while the server is
 stopped. References accept every storage-format name up to 1024 UTF-8 bytes,
-including empty names and names with control characters. Queries, aggregates,
-downsampling, deletion, rollup sources, and appends to an existing imported
-series accept those names. Appending checks membership inside the serialized
-executor; creating a missing series and naming a new rollup target use the
-stricter HTTP rules above. Non-finite values already present in imported files
-are returned as JSON `null`; aggregates follow the library's NaN semantics. See
+including empty names and names with control characters. Queries, SELECT
+statements with quoted names, aggregates, downsampling, deletion, rollup sources,
+and appends to an existing imported series accept those names. Appending checks
+membership inside the serialized executor. Creating a missing series and naming
+a new rollup target use the stricter HTTP rules above. `/v1/query` returns
+non-finite values from imported files as JSON `null`. Aggregates follow the
+library's NaN semantics. See
 [the database API and storage format](Info.md).
+
+### Read-only SELECT
+
+`POST /v1/select` executes one read-only statement. It supports point projections
+or an aggregate over one series, comparisons joined by `AND`, point ordering by
+timestamp, and fixed-width time buckets for aggregates. Each point or bucket
+statement needs an explicit `LIMIT` from 0 to 100,000. An ungrouped aggregate
+returns one row, or zero rows with `LIMIT 0`. Statements can be at most 64 KiB
+long and contain up to 64 comparisons. See the [SELECT grammar](Info.md#select).
+
+```sh
+curl --fail-with-body http://127.0.0.1:8080/v1/select \
+  -H "Authorization: Bearer $SHRUNK_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT timestamp, value FROM temperature WHERE timestamp >= ? AND value > ? ORDER BY timestamp DESC LIMIT ?","params":[1700000000000,21.75,100]}'
+```
+
+`params` defaults to an empty array. Supply one number for each `?`, in order,
+up to 66 parameters. JSON integer tokens must fit in a signed 64-bit integer
+and are required for timestamp comparisons, bucket widths, and row limits.
+Decimal or exponent notation binds a finite 64-bit floating-point value. Value
+comparisons accept both types and use 64-bit floating-point comparison. For
+example, `100` binds as an integer and `100.0` binds as a real value. `-0.0`
+binds as a signed floating-point zero.
+
+The response has `columns` in projection order and `rows` as arrays of cells in
+the same order. Point columns are `timestamp` and `value`. Aggregate column
+names are lowercase, such as `count(*)` or `avg(value)`. A grouped result puts
+the bucket start in the first column, `timestamp`, followed by the aggregate.
+Timestamps and counts are JSON integers. A finite real cell is a JSON number,
+including `-0.0`. SQL `NULL` is JSON `null`. A non-finite cell from imported
+data or aggregate arithmetic is the string `"NaN"`, `"inf"`, or `"-inf"`.
+`stats` has the same block, point, and byte counters as `/v1/query`.
 
 ## Deletion, retention, and rollups
 
@@ -348,8 +384,11 @@ replacement, clean shutdown, the runtime UID, and the health probe. It also
 tests range/series deletion, accidental omitted ranges, explicit retention,
 bounded bucket pagination, cross-block aggregation, compressed rollup storage,
 restart persistence, and startup/scheduled wall-clock expiry. Use
-`--scenario base`, `--scenario lifecycle`, or `--scenario retention` to run one
-group; the default runs all scenarios on separate data volumes. `--scenario admission` verifies configured socket limits, partial requests, HTTP admission,
+`--scenario base`, `--scenario lifecycle`, `--scenario select`, or
+`--scenario retention` to run one group. The default runs all scenarios on
+separate data volumes. `--scenario select` exercises authenticated SELECT,
+parameter validation, block skipping, and result encoding. `--scenario admission`
+verifies configured socket limits, partial requests, HTTP admission,
 status authentication, and recovery after disconnected clients. Rust tests
 exercise queue/start cancellation races, FIFO/maintenance fairness, adaptive
 target limits, socket ownership through slow responses and keep-alive, imported

@@ -6,6 +6,7 @@ import concurrent.futures
 import errno
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -261,6 +262,68 @@ def exercise_lifecycle(server):
     server.stop()
 
 
+def exercise_select(server):
+    server.start()
+    path = "/v1/select"
+    server.request(path, {}, auth=False, status=401)
+    server.request(path, {}, content_type="text/plain", status=415)
+    server.request(path, raw=b" " * (1024 * 1024 + 1), status=413)
+    server.request(path, {"sql": "SELECT * FROM raw LIMIT 1" + " " * 65536}, status=413)
+
+    points = [{"ts": ts, "value": ts // 1024 + 2.5} for ts in range(-1024, 2048)]
+    server.request("/v1/write", {"series": "raw", "points": points})
+    result = server.request(path, {
+        "sql": "SELECT value, timestamp FROM raw WHERE timestamp >= ? AND value > ? LIMIT ?",
+        "params": [0, 3.0, 2],
+    })
+    assert result["columns"] == ["value", "timestamp"]
+    assert result["rows"] == [[3.5, 1024], [3.5, 1025]]
+    assert result["stats"]["blocks_skipped_time"] == 1
+    assert result["stats"]["blocks_skipped_value"] == 1
+    assert result["stats"]["blocks_decoded"] == 1
+    assert server.request(path, {"sql": "SELECT timestamp FROM raw ORDER BY timestamp DESC LIMIT 2"})["rows"] == [[2047], [2046]]
+    assert server.request(path, {"sql": "SELECT * FROM raw LIMIT 0"})["rows"] == []
+
+    buckets = server.request(path, {
+        "sql": "SELECT COUNT(*) FROM raw WHERE timestamp >= ? GROUP BY time_bucket(?) LIMIT ?",
+        "params": [-10, 600, 3],
+    })
+    assert buckets["columns"] == ["timestamp", "count(*)"]
+    assert buckets["rows"] == [[-600, 10], [0, 600], [600, 600]]
+    scalar = server.request(path, {"sql": "SELECT count(*) FROM raw"})
+    assert scalar["columns"] == ["count(*)"] and scalar["rows"] == [[len(points)]]
+    assert server.request(path, {"sql": "SELECT sum(value) FROM raw WHERE timestamp < -1024"})["rows"] == [[None]]
+    assert server.request(path, {"sql": "SELECT avg(value) FROM raw LIMIT 0"})["rows"] == []
+    server.request(path, {"sql": "SELECT * FROM absent LIMIT 1"}, status=404)
+
+    extremes = [{"ts": -(2**63), "value": -0.0}, {"ts": 2**63 - 1, "value": 4}]
+    server.request("/v1/write", {"series": "extreme", "points": extremes})
+    result = server.request(path, {
+        "sql": "SELECT * FROM extreme WHERE timestamp >= ? AND timestamp <= ? LIMIT ?",
+        "params": [-(2**63), 2**63 - 1, 100000],
+    })
+    assert result["columns"] == ["timestamp", "value"]
+    assert result["rows"] == [[-(2**63), -0.0], [2**63 - 1, 4.0]]
+    assert math.copysign(1.0, result["rows"][0][1]) == -1.0
+    server.request("/v1/write", {"series": "large", "points": [{"ts": 1, "value": 1e308}, {"ts": 2, "value": 1e308}]})
+    assert server.request(path, {"sql": "SELECT sum(value) FROM large"})["rows"] == [["inf"]]
+
+    value_param = "SELECT value FROM raw WHERE value > ? LIMIT 1"
+    for params in (None, {}, "2", [], ["2"], [True], [None], [[2]], [{}], [2**63], [-(2**63) - 1], [2**64], [0, 1], [0] * 67):
+        server.request(path, {"sql": value_param, "params": params}, status=400)
+    server.request(path, raw=b'{"sql":"SELECT value FROM raw WHERE value > ? LIMIT 1","params":[1e999]}', status=400)
+    server.request(path, raw=b'{"sql":"SELECT * FROM raw LIMIT 1","sql":"SELECT * FROM raw LIMIT 1"}', status=400)
+    for body in ({}, ["SELECT * FROM raw LIMIT 1", []], {"sql": "SELECT * FROM raw LIMIT 1", "extra": 1},
+                 {"sql": "SELECT * FROM raw"}, {"sql": "SELECT count(*) FROM raw GROUP BY time_bucket(1)"},
+                 {"sql": "SELECT * FROM raw LIMIT ?", "params": [100001]},
+                 {"sql": "SELECT * FROM raw WHERE timestamp > ? LIMIT 1", "params": [2.0]},
+                 {"sql": "SELECT * FROM raw LIMIT ?", "params": [1.0]},
+                 {"sql": "SELECT * FROM raw LIMIT ?", "params": [-1]},
+                 {"sql": "DELETE FROM raw"}, {"sql": "SELECT * FROM raw LIMIT 1; SELECT * FROM raw LIMIT 1"}):
+        server.request(path, body, status=400)
+    server.stop()
+
+
 def exercise_retention_policy(server):
     # Policy is disabled by default. Expired values first recover from the WAL.
     server.start()
@@ -443,9 +506,10 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--binary", type=lambda p: str(Path(p).resolve()))
     source.add_argument("--image")
-    parser.add_argument("--scenario", choices=["all", "base", "lifecycle", "retention", "admission"], default="all")
+    scenarios = {"base": exercise, "lifecycle": exercise_lifecycle, "select": exercise_select,
+                 "retention": exercise_retention_policy, "admission": exercise_admission}
+    parser.add_argument("--scenario", choices=["all", *scenarios], default="all")
     args = parser.parse_args()
-    scenarios = {"base": exercise, "lifecycle": exercise_lifecycle, "retention": exercise_retention_policy, "admission": exercise_admission}
     for name, scenario in scenarios.items():
         if args.scenario not in ("all", name):
             continue

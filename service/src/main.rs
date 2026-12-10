@@ -22,6 +22,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{watch, Semaphore};
 
 mod runtime;
+mod select;
 use runtime::{serve_limited, Config, Executor};
 
 const MAX_BODY: usize = 1024 * 1024;
@@ -583,6 +584,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let router = Router::new()
         .route("/v1/write", post(write))
         .route("/v1/query", post(query))
+        .route("/v1/select", post(select::select))
         .route("/v1/aggregate", post(aggregate))
         .route("/v1/delete", post(delete_range))
         .route("/v1/delete-series", post(delete_series))
