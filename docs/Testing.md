@@ -192,6 +192,15 @@ of those buckets, and unaligned 1,000 ms buckets with a time and value filter.
 It compares with grouping materialized query points and with downsampling for
 the aligned case.
 
+For positional parameters, run the same filtered forward limit with SQL
+literals, with four bound parameters, and with a previously parsed statement.
+The benchmark checks that both forms return the same 25 points and decode the
+same number of blocks. It also measures parsing separately from the scan.
+
+```sh
+cargo test --locked --release --test shrunk select_parameter_query_benchmark -- --ignored --nocapture
+```
+
 ## Reproducible compression benchmarks
 
 Build in release mode first:

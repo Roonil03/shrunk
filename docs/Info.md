@@ -13,7 +13,7 @@ shrunk query <db> --series NAME [--from MS] [--to MS]
               [--gt X|--ge X|--lt X|--le X|--eq X|--ne X]
               [--every MS] [--limit N] [--csv] [--explain]
 
-shrunk select <db> '<SELECT statement>' [--csv] [--explain]
+shrunk select <db> '<SELECT statement>' [--params N[,N...]] [--csv] [--explain]
 
 shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
 shrunk retain <db> --since MS
@@ -101,8 +101,8 @@ Comparisons use `=`, `!=`, `<>`, `<`, `<=`, `>`, or `>=`. Write value bounds
 as finite numbers. A stored
 NaN satisfies `!=` and `<>` and fails the other comparisons.
 
-Statements allow up to 64 KiB, 64 comparisons, and 32 levels of nested
-WHERE parentheses. `LIMIT 0` returns zero rows. Rows use space-separated
+Statements allow up to 64 KiB, 64 comparisons, 66 parameters, and 32 levels
+of nested WHERE parentheses. `LIMIT 0` returns zero rows. Rows use space-separated
 columns by default. `--csv` adds a header and uses commas, and `--explain`
 writes query statistics to stderr. See the
 [SELECT query microbenchmark](Testing.md#select-query-microbenchmark) for
@@ -125,6 +125,28 @@ Only matching points contribute, including in partial buckets. Empty buckets
 are omitted and `LIMIT` counts emitted buckets. For buckets containing only
 NaNs, average, min, and max return `null`, sum returns zero, and count includes
 every matching point. Arithmetic NaN is printed as `NaN`.
+
+#### Positional parameters
+
+Use `?` for a timestamp or value comparison operand, a bucket width, or a
+`LIMIT`. Supply exactly one number per `?`, from left to right. Timestamps and
+bucket widths use signed 64-bit integers, and bucket widths must be positive.
+Limits use nonnegative signed 64-bit integers that fit the platform's `usize`.
+Value comparisons accept integers and finite floating-point numbers and compare
+as `f64`. A `?` in a double-quoted series name is part of the identifier.
+
+```sh
+shrunk select /tmp/cpu.db \
+  'SELECT AVG(value) FROM cpu WHERE timestamp >= ? AND value > ? GROUP BY time_bucket(?) LIMIT ?' \
+  --params 1700000000000,60.5,60000,5 --csv
+```
+
+Pass `--params` once as a comma-separated list without whitespace. Every entry
+must contain a number and can start with a sign. Numbers without a decimal point
+or exponent must fit a signed 64-bit integer. Include a decimal point or `e`/`E`
+exponent for a finite floating-point number. Omit `--params` when the statement
+has no placeholders. Parameters are parsed as numbers and bound directly to
+the statement.
 
 #### Paginating point rows
 
@@ -186,6 +208,23 @@ println!("avg = {:?}", avg.value);
 let latest = db
     .select("SELECT timestamp FROM cpu WHERE value >= 50 ORDER BY timestamp DESC LIMIT 5")
     .unwrap();
+println!("latest = {:?}", latest.rows);
+```
+
+`Db::select_with_params` executes a statement and its positional values in one
+call. `SelectStatement::parse` binds the values before execution, so callers can
+inspect the series, limit, and result shape or execute the same statement again.
+
+```rust
+use shrunk::{SelectParam, SelectStatement};
+
+let threshold = SelectParam::Real(50.5);
+let limit = SelectParam::Integer(5);
+let statement = SelectStatement::parse(
+    "SELECT timestamp FROM cpu WHERE value >= ? ORDER BY timestamp DESC LIMIT ?",
+    &[threshold, limit],
+).unwrap();
+let latest = statement.execute(&db).unwrap();
 println!("latest = {:?}", latest.rows);
 ```
 
