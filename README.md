@@ -96,12 +96,12 @@ can unpack one block without touching the other 195. A zip file answers "what is
 on page 400?" by unpacking everything up to page 400. shrunk answers by reading
 the label on the box.
 
-## What shrunk is not
+## Scope
 
-- It is not a cloud service. It runs in one local process; durable writes use a
-  snapshot file and a write-ahead log.
-- It is not a replacement for Prometheus, InfluxDB, or TimescaleDB. There is no
-  replication, clustering, or SQL.
+- shrunk runs in one local process. Durable writes use a snapshot file and a
+  write-ahead log.
+- Its read-only SELECT language supports filtering, aggregation, and exact
+  timestamp alignment. Use the write APIs to ingest data.
 - It is a small project meant to be read, run, and extended.
 
 ## Documentation
@@ -116,7 +116,8 @@ the label on the box.
   and recent-history XOR coding.
 - [CLI, library, and on-disk format](docs/Info.md): commands, the Rust API, the
   v3 file layout, and the write-ahead log.
-- [SELECT query language](docs/Select.md) covers projections, filters, ordering and aggregates.
+- [SELECT query language](docs/Select.md) covers predicates, paging, time
+  buckets, exact timestamp alignment, and plans.
 - [Testing and benchmarks](docs/Testing.md): test commands, coverage, and
   reproducible compression benchmarks.
 - [Decimal frame-of-reference experiment](docs/research/decimal-for.md) measures
@@ -146,8 +147,9 @@ the label on the box.
 - `open` reads and validates a v3 snapshot one block at a time. The block index
   stays in memory, and queries read compressed payloads from disk as needed.
   Each v3 snapshot is limited to one million blocks and 64 GiB.
-- Queries and aggregates operate on one series at a time, with at most one
-  value comparison per request.
+- Structured queries and aggregates take one series and one optional value
+  filter. SELECT combines comparisons with AND and OR and can align two series
+  with bounded exact-timestamp left joins.
 - Materialized rollups capture the source at creation time. Reflecting later
   source changes requires rebuilding the rollup.
 - Compression depends on the data. Each v3 block belongs to one series and adds
