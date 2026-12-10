@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use shrunk::bits::{BitReader, BitWriter};
 use shrunk::gen::{generate, Pattern};
 use shrunk::{
-    Agg, Block, Codec, Db, Error, Point, Predicate, Query, SelectRows, SelectValue, FORMAT_MAGIC,
-    FORMAT_VERSION,
+    Agg, Block, Codec, Db, Error, Point, Predicate, Query, SelectParam, SelectRows,
+    SelectStatement, SelectValue, FORMAT_MAGIC, FORMAT_VERSION,
 };
 
 struct TempDir(PathBuf);
@@ -1340,6 +1340,254 @@ fn select_buckets_cli_formats_timestamps_and_typed_values() {
     assert_eq!(count.stdout, b"timestamp,count(*)\n-10,1\n0,2\n");
     let empty = run(&format!("{sql} LIMIT 0"), &["--csv"]);
     assert_eq!(empty.stdout, b"timestamp,avg(value)\n");
+}
+
+#[test]
+fn select_binds_numeric_parameters_in_order() {
+    use SelectParam::{Integer, Real};
+
+    let exact = 9_007_199_254_740_993;
+    let points = [
+        Point::new(i64::MIN, -2.0),
+        Point::new(-1, -0.5),
+        Point::new(0, 1.25),
+        Point::new(9, 2.0),
+        Point::new(10, 3.0),
+        Point::new(exact - 1, 4.0),
+        Point::new(exact, 5.0),
+        Point::new(i64::MAX, 6.0),
+    ];
+    let mut db = Db::with_block_size(2);
+    db.write_many("metric?", &points).unwrap();
+    let statement = SelectStatement::parse(
+        "SELECT * FROM \"metric?\" WHERE timestamp>=? AND timestamp <= ? AND value > 3.5
+         AND value <= ? ORDER BY timestamp ASC LIMIT ?;",
+        &[Integer(exact), Integer(i64::MAX), Real(5.5), Integer(1)],
+    )
+    .unwrap();
+    assert_eq!(statement.series(), "metric?");
+    assert_eq!(statement.limit(), Some(1));
+    assert!(!statement.is_scalar());
+    for _ in 0..2 {
+        let result = statement.execute(&db).unwrap();
+        assert!(matches!(result.rows, SelectRows::TimestampValue(p) if p == points[6..7]));
+    }
+
+    let compound = db
+        .select_with_params(
+            "SELECT timestamp FROM \"metric?\" WHERE (timestamp < '1970-01-01T00:00:00Z'
+             AND value < ?) OR timestamp = ? LIMIT ?",
+            &[Real(-1.0), Integer(exact), Integer(2)],
+        )
+        .unwrap();
+    assert!(matches!(compound.rows, SelectRows::Timestamp(rows) if rows == [i64::MIN, exact]));
+
+    let buckets = SelectStatement::parse(
+        "SELECT COUNT(*) FROM \"metric?\" WHERE value >= ? GROUP BY time_bucket(?) LIMIT ?",
+        &[Integer(0), Integer(10), Integer(2)],
+    )
+    .unwrap();
+    assert!(!buckets.is_scalar());
+    assert!(matches!(
+        buckets.execute(&db).unwrap().rows,
+        SelectRows::Buckets { rows, .. }
+            if rows == [(0, SelectValue::Count(2)), (10, SelectValue::Count(1))]
+    ));
+
+    let scalar = SelectStatement::parse(
+        "SELECT SUM(value) FROM \"metric?\" WHERE timestamp = ?",
+        &[Integer(i64::MIN)],
+    )
+    .unwrap();
+    assert!(scalar.is_scalar());
+    assert_eq!(scalar.limit(), None);
+    assert!(matches!(
+        scalar.execute(&db).unwrap().rows,
+        SelectRows::Aggregate {
+            value: Some(SelectValue::Number(-2.0)),
+            ..
+        }
+    ));
+    assert!(matches!(
+        db.select_with_params("SELECT COUNT(*) FROM \"metric?\" LIMIT ?", &[Integer(0)])
+            .unwrap()
+            .rows,
+        SelectRows::Aggregate { value: None, .. }
+    ));
+}
+
+#[test]
+fn select_rejects_invalid_parameters_and_numeric_tokens() {
+    use SelectParam::{Integer, Real};
+
+    let timestamp = "SELECT * FROM s WHERE timestamp = ?";
+    let value = "SELECT * FROM s WHERE value > ?";
+    let width = "SELECT COUNT(*) FROM s GROUP BY time_bucket(?)";
+    let limit = "SELECT * FROM s LIMIT ?";
+    let invalid: &[(&str, &[SelectParam])] = &[
+        (timestamp, &[]),
+        (timestamp, &[Real(1.0)]),
+        (timestamp, &[Integer(1), Integer(2)]),
+        (value, &[Real(f64::NAN)]),
+        (value, &[Real(f64::INFINITY)]),
+        (value, &[Real(f64::NEG_INFINITY)]),
+        (width, &[Integer(0)]),
+        (width, &[Integer(-1)]),
+        (width, &[Real(1.0)]),
+        (limit, &[Integer(-1)]),
+        (limit, &[Real(1.0)]),
+        ("SELECT * FROM s LIMIT ?; SELECT * FROM s", &[Integer(1)]),
+        ("SELECT * FROM s LIMIT ?0", &[Integer(1)]),
+        ("SELECT * FROM s LIMIT +1", &[]),
+        ("SELECT * FROM s LIMIT 18446744073709551616", &[]),
+        (
+            "SELECT * FROM s WHERE timestamp = ?AND value = 1",
+            &[Integer(1)],
+        ),
+        ("SELECT * FROM s WHERE timestamp = 1AND value = 1", &[]),
+        ("SELECT * FROM s WHERE value > ?_x", &[Integer(1)]),
+        (
+            "SELECT COUNT(*) FROM s GROUP BY time_bucket(?1)",
+            &[Integer(1)],
+        ),
+        ("SELECT * FROM s WHERE timestamp = +?", &[Integer(1)]),
+        ("SELECT * FROM s WHERE timestamp = 9223372036854775808", &[]),
+        ("SELECT ? FROM s", &[Integer(1)]),
+        ("SELECT * FROM ?", &[Integer(1)]),
+        ("SELECT * FROM \"s?\"", &[Integer(1)]),
+    ];
+    for (sql, params) in invalid {
+        assert!(
+            matches!(
+                SelectStatement::parse(sql, params),
+                Err(Error::InvalidInput(_))
+            ),
+            "{sql} with {params:?}"
+        );
+    }
+
+    let conditions = ["value >= ?"; 64].join(" AND ");
+    let sql = format!("SELECT COUNT(*) FROM s WHERE {conditions} GROUP BY time_bucket(?) LIMIT ?");
+    let mut params = vec![Integer(1); SelectStatement::MAX_PARAMS];
+    assert!(SelectStatement::parse(&sql, &params).is_ok());
+    assert!(matches!(
+        SelectStatement::parse(
+            &format!("SELECT * FROM s WHERE {conditions} AND value >= ?"),
+            &params[..65],
+        ),
+        Err(Error::Limit(_))
+    ));
+    params.push(Integer(1));
+    assert!(matches!(
+        SelectStatement::parse(&sql, &params),
+        Err(Error::Limit(_))
+    ));
+    assert_eq!(
+        SelectStatement::parse(limit, &[Integer(i64::MAX)])
+            .map(|s| s.limit())
+            .ok(),
+        usize::try_from(i64::MAX).ok().map(Some),
+    );
+}
+
+#[test]
+fn select_cli_numeric_parameters() {
+    let dir = TempDir::new("select-params");
+    let path = dir.p("select.shrunk");
+    let mut db = Db::new();
+    db.write_many(
+        "s",
+        &[
+            Point::new(-10, 1.25),
+            Point::new(9_007_199_254_740_993, 2.0),
+        ],
+    )
+    .unwrap();
+    db.save(&path).unwrap();
+    let run = |sql: &str, params: &str| {
+        Command::new(env!("CARGO_BIN_EXE_shrunk"))
+            .arg("select")
+            .arg(&path)
+            .arg(sql)
+            .args(["--csv", "--params", params])
+            .output()
+            .unwrap()
+    };
+    let sql = "SELECT * FROM s WHERE timestamp <= ? AND value > ? LIMIT ?";
+    let exact = run(sql, "9007199254740993,1.75e0,1");
+    assert!(exact.status.success(), "{:?}", exact.stderr);
+    assert_eq!(exact.stdout, b"timestamp,value\n9007199254740993,2\n");
+    let negative = run(sql, "-10,1,1");
+    assert!(negative.status.success(), "{:?}", negative.stderr);
+    assert_eq!(negative.stdout, b"timestamp,value\n-10,1.25\n");
+    for params in [
+        "",
+        "1,,0",
+        "1,0,",
+        "1, 1,1",
+        "1,NaN,1",
+        "1,1e999,1",
+        "1,9223372036854775808,1",
+        "1,1",
+        "1,1,1,1",
+        "1,1,1.0",
+        "1e0,1,1",
+        "1,1,1;SELECT",
+    ] {
+        let invalid = run(sql, params);
+        assert!(!invalid.status.success(), "{params}");
+        assert!(invalid.stdout.is_empty(), "{params}");
+    }
+}
+
+#[test]
+#[ignore = "release query microbenchmark"]
+fn select_parameter_query_benchmark() {
+    use std::hint::black_box;
+
+    let mut db = Db::new();
+    db.write_many("cpu", &generate(Pattern::Cpu, 131_072, 0, 1))
+        .unwrap();
+    let literal = "SELECT * FROM cpu WHERE timestamp >= 100000 AND timestamp <= 105000
+        AND value > 55 LIMIT 25";
+    let bound = "SELECT * FROM cpu WHERE timestamp >= ? AND timestamp <= ? AND value > ? LIMIT ?";
+    let params = [
+        SelectParam::Integer(100_000),
+        SelectParam::Integer(105_000),
+        SelectParam::Real(55.0),
+        SelectParam::Integer(25),
+    ];
+    let statement = SelectStatement::parse(bound, &params).unwrap();
+    let literal_result = db.select(literal).unwrap();
+    let parameter_result = statement.execute(&db).unwrap();
+    let (SelectRows::TimestampValue(expected), SelectRows::TimestampValue(actual)) =
+        (literal_result.rows, parameter_result.rows)
+    else {
+        panic!("expected point rows");
+    };
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 25);
+    assert_eq!(
+        parameter_result.stats.blocks_decoded,
+        literal_result.stats.blocks_decoded
+    );
+
+    measure_query("parse SELECT with literals", 40_000, || {
+        SelectStatement::parse(black_box(literal), &[]).unwrap()
+    });
+    measure_query("parse SELECT with four parameters", 40_000, || {
+        SelectStatement::parse(black_box(bound), black_box(&params)).unwrap()
+    });
+    measure_query("execute SELECT with literals", 700, || {
+        db.select(black_box(literal)).unwrap()
+    });
+    measure_query("execute SELECT with four parameters", 700, || {
+        db.select_with_params(black_box(bound), black_box(&params))
+            .unwrap()
+    });
+    measure_query("execute a previously parsed SELECT", 700, || {
+        black_box(&statement).execute(&db).unwrap()
+    });
 }
 
 #[test]

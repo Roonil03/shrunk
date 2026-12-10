@@ -10,6 +10,16 @@ const MAX_SELECT_BYTES: usize = 64 * 1024;
 const MAX_SELECT_COMPARISONS: usize = 64;
 const MAX_WHERE_DEPTH: usize = 32;
 
+/// A numeric value supplied for a positional `?` in a SELECT statement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SelectParam {
+    /// Exact signed integer for timestamps, bucket widths, and limits.
+    /// Value comparisons convert it to `f64`.
+    Integer(i64),
+    /// Floating-point value for `value` comparisons. It must be finite.
+    Real(f64),
+}
+
 /// Projected rows and storage work performed by a SELECT statement.
 #[derive(Debug)]
 pub struct SelectResult {
@@ -90,61 +100,18 @@ impl Db {
     /// 64 KiB long and contain up to 64 comparisons and 32 levels of nested
     /// WHERE parentheses.
     pub fn select(&self, sql: &str) -> Result<SelectResult> {
-        if sql.len() > MAX_SELECT_BYTES {
-            return Err(Error::Limit("SELECT statement exceeds 64 KiB".into()));
-        }
-        let query = Parser::new(sql).parse()?;
-        let range = ScanRange {
-            start: query.start,
-            end: query.end,
-            predicates: &query.predicates,
-            excluded: &query.excluded,
-            descending: query.descending,
-            residual: &query.residual,
-        };
-        let series = &query.series;
-        let limit = query.limit;
-        let (rows, stats) = match query.projection {
-            Projection::Timestamp => {
-                let (rows, stats) = self.query_projected(series, range, limit, |p| p.ts)?;
-                (SelectRows::Timestamp(rows), stats)
-            }
-            Projection::Value => {
-                let (rows, stats) = self.query_projected(series, range, limit, |p| p.value)?;
-                (SelectRows::Value(rows), stats)
-            }
-            Projection::TimestampValue => {
-                let (rows, stats) = self.query_projected(series, range, limit, |p| p)?;
-                (SelectRows::TimestampValue(rows), stats)
-            }
-            Projection::ValueTimestamp => {
-                let (rows, stats) =
-                    self.query_projected(series, range, limit, |p| (p.value, p.ts))?;
-                (SelectRows::ValueTimestamp(rows), stats)
-            }
-            Projection::Aggregate(function) => {
-                if let Some(width) = query.bucket_width {
-                    let (rows, stats) = self.aggregate_buckets(
-                        series,
-                        range,
-                        width,
-                        function,
-                        limit.unwrap_or(usize::MAX),
-                        |ts, value| Some((ts, SelectValue::from_aggregate(function, value))),
-                    )?;
-                    (SelectRows::Buckets { function, rows }, stats)
-                } else {
-                    let result = self.aggregate_scan(series, range, function, limit == Some(0))?;
-                    let value = (limit != Some(0))
-                        .then(|| SelectValue::from_aggregate(function, result.value));
-                    (SelectRows::Aggregate { function, value }, result.stats)
-                }
-            }
-        };
-        Ok(SelectResult { rows, stats })
+        self.select_with_params(sql, &[])
+    }
+
+    /// Executes a read-only SELECT with positional numeric parameters.
+    ///
+    /// See [`SelectStatement::parse`] for parameter positions, types, and limits.
+    pub fn select_with_params(&self, sql: &str, params: &[SelectParam]) -> Result<SelectResult> {
+        SelectStatement::parse(sql, params)?.execute(self)
     }
 }
 
+#[derive(Debug)]
 enum Projection {
     Timestamp,
     Value,
@@ -153,7 +120,9 @@ enum Projection {
     Aggregate(Agg),
 }
 
-struct Select {
+/// A parsed SELECT with all positional parameters bound, ready to execute.
+#[derive(Debug)]
+pub struct SelectStatement {
     projection: Projection,
     series: String,
     start: i64,
@@ -166,7 +135,102 @@ struct Select {
     limit: Option<usize>,
 }
 
-impl Select {
+impl SelectStatement {
+    /// Up to 64 comparisons, one bucket width, and one row limit can be bound.
+    pub const MAX_PARAMS: usize = MAX_SELECT_COMPARISONS + 2;
+
+    /// Parses a read-only SELECT and binds `?` placeholders from left to right.
+    ///
+    /// The right-hand operand of a timestamp comparison, the bucket width,
+    /// and `LIMIT` require [`SelectParam::Integer`] when bound. Bucket widths
+    /// must be positive. Limits must be nonnegative and fit in `usize`.
+    /// Value comparisons accept either parameter type and compare as `f64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported SQL or missing, extra, or invalid
+    /// parameters. Statements can be up to 64 KiB and contain up to 64
+    /// comparisons and 32 levels of nested WHERE parentheses.
+    pub fn parse(sql: &str, params: &[SelectParam]) -> Result<Self> {
+        if sql.len() > MAX_SELECT_BYTES {
+            return Err(Error::Limit("SELECT statement exceeds 64 KiB".into()));
+        }
+        if params.len() > Self::MAX_PARAMS {
+            return Err(Error::Limit(format!(
+                "SELECT exceeds {} parameters",
+                Self::MAX_PARAMS
+            )));
+        }
+        Parser::new(sql, params).parse()
+    }
+
+    /// The series name with any identifier quoting resolved.
+    pub fn series(&self) -> &str {
+        &self.series
+    }
+
+    /// The optional maximum number of emitted rows.
+    pub fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// Whether the statement projects a single ungrouped aggregate.
+    pub fn is_scalar(&self) -> bool {
+        matches!(self.projection, Projection::Aggregate(_)) && self.bucket_width.is_none()
+    }
+
+    /// Executes the statement against the given database.
+    pub fn execute(&self, db: &Db) -> Result<SelectResult> {
+        let range = ScanRange {
+            start: self.start,
+            end: self.end,
+            predicates: &self.predicates,
+            excluded: &self.excluded,
+            descending: self.descending,
+            residual: &self.residual,
+        };
+        let series = self.series();
+        let limit = self.limit();
+        let (rows, stats) = match self.projection {
+            Projection::Timestamp => {
+                let (rows, stats) = db.query_projected(series, range, limit, |p| p.ts)?;
+                (SelectRows::Timestamp(rows), stats)
+            }
+            Projection::Value => {
+                let (rows, stats) = db.query_projected(series, range, limit, |p| p.value)?;
+                (SelectRows::Value(rows), stats)
+            }
+            Projection::TimestampValue => {
+                let (rows, stats) = db.query_projected(series, range, limit, |p| p)?;
+                (SelectRows::TimestampValue(rows), stats)
+            }
+            Projection::ValueTimestamp => {
+                let (rows, stats) =
+                    db.query_projected(series, range, limit, |p| (p.value, p.ts))?;
+                (SelectRows::ValueTimestamp(rows), stats)
+            }
+            Projection::Aggregate(function) => {
+                if let Some(width) = self.bucket_width {
+                    let (rows, stats) = db.aggregate_buckets(
+                        series,
+                        range,
+                        width,
+                        function,
+                        limit.unwrap_or(usize::MAX),
+                        |ts, value| Some((ts, SelectValue::from_aggregate(function, value))),
+                    )?;
+                    (SelectRows::Buckets { function, rows }, stats)
+                } else {
+                    let result = db.aggregate_scan(series, range, function, limit == Some(0))?;
+                    let value = (limit != Some(0))
+                        .then(|| SelectValue::from_aggregate(function, result.value));
+                    (SelectRows::Aggregate { function, value }, result.stats)
+                }
+            }
+        };
+        Ok(SelectResult { rows, stats })
+    }
+
     fn filter(&mut self, expr: WhereExpr) {
         match expr {
             WhereExpr::Time(bounds) => self.intersect_time(bounds),
@@ -190,7 +254,7 @@ impl Select {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct TimeBounds {
     start: i64,
     end: i64,
@@ -219,6 +283,7 @@ impl TimeBounds {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum WhereExpr {
     Time(TimeBounds),
     ExcludeTime(i64),
@@ -368,27 +433,65 @@ impl Comparison {
     }
 }
 
+enum Numeric<'a> {
+    Literal(&'a str),
+    Bound(SelectParam),
+}
+
+impl Numeric<'_> {
+    fn integer(self) -> Option<i64> {
+        match self {
+            Self::Literal(literal) => literal.parse().ok(),
+            Self::Bound(SelectParam::Integer(value)) => Some(value),
+            Self::Bound(SelectParam::Real(_)) => None,
+        }
+    }
+
+    fn finite_value(self) -> Option<f64> {
+        let value = match self {
+            Self::Literal(literal) => literal.parse::<f64>().ok()?,
+            Self::Bound(SelectParam::Integer(value)) => value as f64,
+            Self::Bound(SelectParam::Real(value)) => value,
+        };
+        value.is_finite().then_some(value)
+    }
+
+    fn limit(self) -> Option<usize> {
+        match self {
+            Self::Literal(literal) if literal.bytes().all(|b| b.is_ascii_digit()) => {
+                literal.parse().ok()
+            }
+            Self::Bound(SelectParam::Integer(value)) => usize::try_from(value).ok(),
+            _ => None,
+        }
+    }
+}
+
 struct Parser<'a> {
     len: usize,
     rest: &'a str,
+    params: &'a [SelectParam],
+    next_param: usize,
     comparisons: usize,
 }
 
 impl<'a> Parser<'a> {
-    fn new(sql: &'a str) -> Self {
+    fn new(sql: &'a str, params: &'a [SelectParam]) -> Self {
         Self {
             len: sql.len(),
             rest: sql,
+            params,
+            next_param: 0,
             comparisons: 0,
         }
     }
 
-    fn parse(mut self) -> Result<Select> {
+    fn parse(mut self) -> Result<SelectStatement> {
         self.keyword("SELECT")?;
         let projection = self.projection()?;
         self.keyword("FROM")?;
         let series = self.series_name()?;
-        let mut query = Select {
+        let mut query = SelectStatement {
             projection,
             series,
             start: i64::MIN,
@@ -413,9 +516,8 @@ impl<'a> Parser<'a> {
             self.keyword("time_bucket")?;
             self.symbol("(")?;
             let width = self
-                .number()
-                .parse::<i64>()
-                .ok()
+                .numeric()?
+                .integer()
                 .filter(|&n| n > 0)
                 .ok_or_else(|| self.error("expected a positive 64-bit integer bucket width"))?;
             self.symbol(")")?;
@@ -433,14 +535,21 @@ impl<'a> Parser<'a> {
         }
         if self.take_keyword("LIMIT") {
             query.limit = Some(
-                self.take_while(|b| b.is_ascii_digit())
-                    .parse()
-                    .map_err(|_| self.error("expected a nonnegative integer limit"))?,
+                self.numeric()?
+                    .limit()
+                    .ok_or_else(|| self.error("expected a nonnegative integer limit"))?,
             );
         }
         self.take(";");
         if !self.rest.trim_start().is_empty() {
             return Err(self.error("unexpected input after SELECT"));
+        }
+        if self.next_param != self.params.len() {
+            return Err(self.error(&format!(
+                "expected {} parameters, received {}",
+                self.next_param,
+                self.params.len()
+            )));
         }
         Ok(query)
     }
@@ -496,10 +605,8 @@ impl<'a> Parser<'a> {
         } else if column.eq_ignore_ascii_case("value") {
             let op = self.comparison()?;
             let value = self
-                .number()
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
+                .numeric()?
+                .finite_value()
                 .ok_or_else(|| self.error("expected a finite numeric value"))?;
             Ok(WhereExpr::Value(op.value_predicate(value)))
         } else {
@@ -591,7 +698,7 @@ impl<'a> Parser<'a> {
             self.rest = tail;
             return Ok(ts);
         }
-        self.number().parse().map_err(|_| {
+        self.numeric()?.integer().ok_or_else(|| {
             self.error("expected a signed 64-bit integer or single-quoted UTC timestamp")
         })
     }
@@ -600,8 +707,29 @@ impl<'a> Parser<'a> {
         self.take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
     }
 
-    fn number(&mut self) -> &'a str {
-        self.take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    fn numeric(&mut self) -> Result<Numeric<'a>> {
+        let numeric = if self.take("?") {
+            let index = self.next_param;
+            let value = self
+                .params
+                .get(index)
+                .ok_or_else(|| self.error(&format!("missing parameter {}", index + 1)))?;
+            self.next_param += 1;
+            Numeric::Bound(*value)
+        } else {
+            Numeric::Literal(
+                self.take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')),
+            )
+        };
+        if self
+            .rest
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_whitespace() && !matches!(c, ')' | ';'))
+        {
+            return Err(self.error("expected a delimiter after a number or parameter"));
+        }
+        Ok(numeric)
     }
 
     fn take_while(&mut self, keep: impl Fn(u8) -> bool) -> &'a str {
