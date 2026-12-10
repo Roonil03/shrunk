@@ -112,8 +112,12 @@ fn parse_param(raw: &RawValue) -> Result<SelectParam, &'static str> {
 impl SelectReq {
     fn command(self) -> Result<SelectCommand, ApiError> {
         let command = SelectCommand::parse(&self.sql, &self.params.0)?;
-        match &command {
-            SelectCommand::Select(stmt) | SelectCommand::Explain(stmt) => check_ref(stmt.series())?,
+        let stmt = match &command {
+            SelectCommand::Select(stmt) | SelectCommand::Explain(stmt) => stmt,
+        };
+        check_ref(stmt.series())?;
+        if let Some(right) = stmt.right_series() {
+            check_ref(right)?;
         }
         Ok(command)
     }
@@ -160,6 +164,18 @@ fn select_json(result: SelectResult) -> Value {
             json!(["value", "timestamp"]),
             rows.into_iter()
                 .map(|(value, ts)| Value::Array(vec![number_json(value), ts.into()]))
+                .collect(),
+        ),
+        SelectRows::Aligned(rows) => (
+            json!(["timestamp", "left_value", "right_value"]),
+            rows.into_iter()
+                .map(|row| {
+                    Value::Array(vec![
+                        row.ts.into(),
+                        number_json(row.left),
+                        row.right.map_or(Value::Null, number_json),
+                    ])
+                })
                 .collect(),
         ),
         SelectRows::Aggregate { function, value } => (
@@ -266,6 +282,35 @@ mod tests {
         assert_eq!(
             result["rows"].to_string(),
             r#"[[0,"NaN"],[1,"inf"],[2,"-inf"],[3,null],[4,-0.0]]"#
+        );
+    }
+
+    #[test]
+    fn encodes_aligned_nan_and_missing_matches() {
+        use shrunk::AlignedRow;
+
+        let result = select_json(SelectResult {
+            rows: SelectRows::Aligned(vec![
+                AlignedRow {
+                    ts: -1,
+                    left: f64::INFINITY,
+                    right: Some(f64::NAN),
+                },
+                AlignedRow {
+                    ts: 0,
+                    left: -0.0,
+                    right: None,
+                },
+            ]),
+            stats: Default::default(),
+        });
+        assert_eq!(
+            result["columns"],
+            json!(["timestamp", "left_value", "right_value"])
+        );
+        assert_eq!(
+            result["rows"].to_string(),
+            r#"[[-1,"inf","NaN"],[0,-0.0,null]]"#
         );
     }
 }

@@ -1777,6 +1777,268 @@ fn select_parameter_query_benchmark() {
     });
 }
 
+fn alignment_bits(rows: SelectRows) -> Vec<(i64, u64, Option<u64>)> {
+    let SelectRows::Aligned(rows) = rows else {
+        panic!("expected aligned rows");
+    };
+    rows.into_iter()
+        .map(|row| (row.ts, row.left.to_bits(), row.right.map(f64::to_bits)))
+        .collect()
+}
+
+#[test]
+fn select_alignment_matches_exact_reference_for_windows_and_orders() {
+    let timestamps = || {
+        std::iter::once(i64::MIN)
+            .chain(-260..=260)
+            .chain([i64::MAX])
+    };
+    let left: Vec<_> = timestamps()
+        .filter(|ts| ts % 7 != 1)
+        .map(|ts| Point::new(ts, if ts == 0 { -0.0 } else { ts as f64 }))
+        .collect();
+    let right: Vec<_> = timestamps()
+        .filter(|ts| ts % 3 == 0 || [i64::MIN, i64::MAX].contains(ts))
+        .map(|ts| {
+            Point::new(
+                ts,
+                match ts {
+                    0 => f64::from_bits(0x7ff8_0000_0000_0001),
+                    i64::MAX => f64::NEG_INFINITY,
+                    _ => -(ts as f64),
+                },
+            )
+        })
+        .collect();
+    let windows: [(&str, fn(i64) -> bool); 3] = [
+        ("timestamp >= -9223372036854775808", |_| true),
+        ("timestamp >= -220 AND timestamp <= 105", |ts| {
+            (-220..=105).contains(&ts)
+        }),
+        (
+            "(timestamp < -200 OR timestamp >= 100) AND timestamp <> 105",
+            |ts| (ts < -200 || ts >= 100) && ts != 105,
+        ),
+    ];
+
+    for size in [13, 32, 1024] {
+        let mut db = Db::with_block_size(size);
+        db.write_many("left.series", &left).unwrap();
+        db.write_many("right \"series", &right).unwrap();
+        for (condition, matches) in windows {
+            for order in ["ASC", "DESC"] {
+                for limit in [0, 1, 36, 4096] {
+                    let sql = format!(
+                        "SELECT * FROM left.series LEFT JOIN \"right \"\"series\" USING (timestamp)
+                         WHERE {condition} ORDER BY timestamp {order} LIMIT ?;"
+                    );
+                    let stmt =
+                        SelectStatement::parse(&sql, &[SelectParam::Integer(limit)]).unwrap();
+                    assert_eq!(stmt.series(), "left.series");
+                    assert_eq!(stmt.right_series(), Some("right \"series"));
+                    assert!(!stmt.is_scalar());
+                    let result = stmt.execute(&db).unwrap();
+                    let mut expected: Vec<_> = left
+                        .iter()
+                        .filter(|p| matches(p.ts))
+                        .map(|p| {
+                            let other = right.iter().find(|r| r.ts == p.ts);
+                            (p.ts, p.value.to_bits(), other.map(|r| r.value.to_bits()))
+                        })
+                        .collect();
+                    if order == "DESC" {
+                        expected.reverse();
+                    }
+                    expected.truncate(limit as usize);
+                    assert_eq!(alignment_bits(result.rows), expected, "{sql}");
+                    assert_eq!(
+                        result.stats.blocks_total,
+                        left.len() / size + right.len() / size
+                    );
+                    assert_eq!(
+                        result.stats.pending_points,
+                        left.len() % size + right.len() % size
+                    );
+                    if limit == 0 {
+                        assert_eq!(result.stats.blocks_decoded, 0);
+                        assert_eq!(result.stats.blocks_skipped_limit, result.stats.blocks_total);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn select_alignment_rejects_unsupported_syntax_and_validates_both_inputs() {
+    let mut db = Db::with_block_size(1);
+    db.write("a", 0, 1.0).unwrap();
+    db.write("b", 0, 2.0).unwrap();
+    for sql in [
+        "SELECT timestamp, value FROM a LEFT JOIN b USING (timestamp) LIMIT 1",
+        "SELECT AVG(value) FROM a LEFT JOIN b USING (timestamp) LIMIT 1",
+        "SELECT * FROM a JOIN b USING (timestamp) LIMIT 1",
+        "SELECT * FROM a RIGHT JOIN b USING (timestamp) LIMIT 1",
+        "SELECT * FROM a LEFT JOIN b ON a.timestamp=b.timestamp LIMIT 1",
+        "SELECT * FROM a LEFT JOIN b USING (value) LIMIT 1",
+        "SELECT * FROM a LEFT JOIN b USING (timestamp, value) LIMIT 1",
+        "SELECT * FROM a LEFT JOIN b USING (timestamp) LEFT JOIN a USING (timestamp) LIMIT 1",
+        "SELECT * FROM a LEFT JOIN b USING (timestamp) WHERE value = 2 LIMIT 1",
+        "SELECT * FROM a LEFT JOIN b USING (timestamp) WHERE timestamp = 0 OR (value = 2 AND timestamp = 1) LIMIT 1",
+        "SELECT * FROM a LEFT JOIN b USING (timestamp) WHERE a.timestamp = 0 LIMIT 1",
+        "SELECT * FROM a LEFT JOIN b USING (timestamp) ORDER BY value LIMIT 1",
+        "SELECT * FROM a LEFT JOIN b USING (timestamp) LIMIT -1",
+        "SELECT * FROM a LEFT JOIN b USING (timestamp)",
+    ] {
+        assert!(matches!(db.select(sql), Err(Error::InvalidInput(_))), "{sql}");
+    }
+    let join = "SELECT * FROM a LEFT JOIN b USING (timestamp)";
+    assert!(matches!(
+        db.select(&format!("{join} LIMIT 4097")),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(
+        db.select_with_params(&format!("{join} LIMIT ?"), &[SelectParam::Integer(4097)]),
+        Err(Error::Limit(_))
+    ));
+    assert!(
+        matches!(db.select("SELECT * FROM missing LEFT JOIN b USING (timestamp) LIMIT 0"), Err(Error::UnknownSeries(s)) if s == "missing")
+    );
+    assert!(
+        matches!(db.select("SELECT * FROM a LEFT JOIN missing USING (timestamp) LIMIT 0"), Err(Error::UnknownSeries(s)) if s == "missing")
+    );
+    assert!(
+        matches!(db.select("SELECT * FROM a LEFT JOIN missing USING (timestamp) WHERE timestamp < -9223372036854775808 LIMIT 1"), Err(Error::UnknownSeries(s)) if s == "missing")
+    );
+    for empty in [
+        "timestamp < -9223372036854775808",
+        "timestamp > 9223372036854775807",
+    ] {
+        let result = db.select(&format!("{join} WHERE {empty} LIMIT 1")).unwrap();
+        assert!(alignment_bits(result.rows).is_empty());
+        assert_eq!(result.stats.blocks_skipped_time, 2);
+        assert_eq!(result.stats.blocks_decoded, 0);
+    }
+    let self_join = db
+        .select("SELECT * FROM a LEFT JOIN a USING (timestamp) LIMIT 1")
+        .unwrap();
+    assert_eq!(
+        alignment_bits(self_join.rows),
+        [(0, 1.0f64.to_bits(), Some(1.0f64.to_bits()))]
+    );
+}
+
+#[test]
+fn select_alignment_caps_right_candidates_within_the_emitted_left_span() {
+    let mut db = Db::with_block_size(128);
+    let left: Vec<_> = [0, 4095, 4096, 8192]
+        .into_iter()
+        .map(|ts| Point::new(ts, 10.0))
+        .collect();
+    let right: Vec<_> = (-4096..=8192).map(|ts| Point::new(ts, 20.0)).collect();
+    db.write_many("a", &left).unwrap();
+    db.write_many("b", &right).unwrap();
+    let join = "SELECT * FROM a LEFT JOIN b USING (timestamp)";
+    let page = db.select(&format!("{join} LIMIT 2")).unwrap();
+    assert_eq!(
+        alignment_bits(page.rows),
+        [0, 4095].map(|ts| (ts, 10.0f64.to_bits(), Some(20.0f64.to_bits())))
+    );
+    assert_eq!(page.stats.blocks_total, 96);
+    assert_eq!(page.stats.blocks_skipped_time, 64);
+    assert_eq!(page.stats.blocks_decoded, 32);
+    assert!(matches!(
+        db.select(&format!("{join} LIMIT 3")),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(
+        db.select(&format!("{join} ORDER BY timestamp DESC LIMIT 2")),
+        Err(Error::Limit(_))
+    ));
+    let excluded = db
+        .select(&format!("{join} WHERE timestamp <> 1 LIMIT 3"))
+        .unwrap();
+    assert_eq!(alignment_bits(excluded.rows).len(), 3);
+    let next_page = db
+        .select_with_params(
+            &format!("{join} WHERE timestamp > ? LIMIT 1"),
+            &[SelectParam::Integer(4095)],
+        )
+        .unwrap();
+    assert_eq!(
+        alignment_bits(next_page.rows),
+        [(4096, 10.0f64.to_bits(), Some(20.0f64.to_bits()))]
+    );
+}
+
+#[test]
+fn select_alignment_cli_distinguishes_nan_and_null() {
+    let dir = TempDir::new("select-alignment");
+    let path = dir.p("aligned.shrunk");
+    let mut db = Db::with_block_size(1);
+    db.write("a", -1, 1.0).unwrap();
+    db.write("a", 2, 2.0).unwrap();
+    db.write("b", -1, f64::NAN).unwrap();
+    db.save(&path).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shrunk"))
+        .arg("select")
+        .arg(path)
+        .args([
+            "SELECT * FROM a LEFT JOIN b USING (timestamp) ORDER BY timestamp DESC LIMIT ?",
+            "--params",
+            "2",
+            "--csv",
+            "--explain",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "timestamp,left_value,right_value\n2,2,null\n-1,1,NaN\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("blocks: 3 total"));
+}
+
+#[test]
+#[ignore = "release query microbenchmark"]
+fn select_alignment_query_benchmark() {
+    use std::hint::black_box;
+
+    let mut db = Db::new();
+    db.write_many("cpu", &generate(Pattern::Cpu, 65_536, 0, 20))
+        .unwrap();
+    db.write_many("load", &generate(Pattern::Saw, 524_288, 0, 3))
+        .unwrap();
+    for order in ["ASC", "DESC"] {
+        let sql = format!(
+            "SELECT * FROM cpu LEFT JOIN load USING (timestamp)
+                           WHERE timestamp >= 800001 AND timestamp <= 870001
+                           ORDER BY timestamp {order} LIMIT 128"
+        );
+        let stmt = SelectStatement::parse(&sql, &[]).unwrap();
+        let result = stmt.execute(&db).unwrap();
+        let rows = alignment_bits(result.rows);
+        let stats = result.stats;
+        assert_eq!(rows.len(), 128);
+        assert!(rows
+            .iter()
+            .all(|(ts, _, right)| right.is_some() == (ts % 3 == 0)));
+        assert!(stats.blocks_decoded < 10);
+        assert!(stats.blocks_skipped_time > 250);
+        println!("{order}: {} rows, {} blocks decoded, {} time skips, {} limit skips, {} decoded points, {} decoded bytes",
+            rows.len(), stats.blocks_decoded, stats.blocks_skipped_time, stats.blocks_skipped_limit,
+            stats.points_decoded, stats.bytes_decoded);
+        measure_query(&format!("exact left join {order}"), 300, || {
+            black_box(&stmt).execute(&db).unwrap()
+        });
+    }
+}
+
 #[test]
 fn snapshots_legacy_v1_v2_and_corruption() {
     let dir = TempDir::new("snap");

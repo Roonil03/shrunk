@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::block::{Block, Payload, BLOCK_HEADER_BYTES, MAX_BLOCK_POINTS, MAX_PAYLOAD_BYTES};
 use crate::codec::Codec;
 use crate::crc::crc32;
-use crate::select::{BlockMatch, WhereExpr};
+use crate::select::{AlignedRow, BlockMatch, WhereExpr, MAX_ALIGNMENT_RIGHT_POINTS};
 use crate::wal::{self, Wal};
 use crate::Point;
 
@@ -218,6 +218,19 @@ impl QueryStats {
     pub fn compression_skips(&self) -> usize {
         self.blocks_skipped_time + self.blocks_skipped_value
     }
+
+    fn add_scan(&mut self, other: Self) {
+        self.blocks_total += other.blocks_total;
+        self.blocks_visited += other.blocks_visited;
+        self.blocks_decoded += other.blocks_decoded;
+        self.blocks_skipped_time += other.blocks_skipped_time;
+        self.blocks_skipped_value += other.blocks_skipped_value;
+        self.blocks_skipped_limit += other.blocks_skipped_limit;
+        self.fast_blocks += other.fast_blocks;
+        self.points_decoded += other.points_decoded;
+        self.pending_points += other.pending_points;
+        self.bytes_decoded += other.bytes_decoded;
+    }
 }
 
 pub struct Query<'a> {
@@ -399,6 +412,28 @@ impl Series {
 
     fn point_count(&self) -> u64 {
         self.blocks.iter().map(|b| u64::from(b.count)).sum::<u64>() + self.pending.len() as u64
+    }
+
+    fn query_projected<T>(
+        &self,
+        range: ScanRange<'_>,
+        limit: Option<usize>,
+        project: impl Fn(Point) -> T,
+    ) -> Result<(Vec<T>, QueryStats)> {
+        let limit = limit.unwrap_or(usize::MAX);
+        let mut out = Vec::new();
+        let (stats, _) = self.scan(range, limit == 0, |input| {
+            let ScanInput::Point(p) = input else {
+                return Ok(ScanStep::Continue);
+            };
+            push_limited(&mut out, project(p))?;
+            if out.len() == limit {
+                Ok(ScanStep::Stop)
+            } else {
+                Ok(ScanStep::Continue)
+            }
+        })?;
+        Ok((out, stats))
     }
 
     fn scan<F>(
@@ -696,21 +731,68 @@ impl Db {
         limit: Option<usize>,
         project: impl Fn(Point) -> T,
     ) -> Result<(Vec<T>, QueryStats)> {
-        let s = self.get_series(series)?;
-        let limit = limit.unwrap_or(usize::MAX);
-        let mut out = Vec::new();
-        let (stats, _) = s.scan(range, limit == 0, |input| {
-            let ScanInput::Point(p) = input else {
+        self.get_series(series)?
+            .query_projected(range, limit, project)
+    }
+
+    pub(crate) fn query_alignment(
+        &self,
+        left: &str,
+        right: &str,
+        range: ScanRange<'_>,
+        limit: usize,
+    ) -> Result<(Vec<AlignedRow>, QueryStats)> {
+        let left = self.get_series(left)?;
+        let right = self.get_series(right)?;
+        let (mut rows, mut stats) = left.query_projected(range, Some(limit), |p| AlignedRow {
+            ts: p.ts,
+            left: p.value,
+            right: None,
+        })?;
+
+        let (start, end) = match (rows.first(), rows.last()) {
+            (Some(first), Some(last)) => (first.ts.min(last.ts), first.ts.max(last.ts)),
+            _ => (1, 0),
+        };
+        // An exact right match also satisfies the left row's timestamp filters.
+        let right_range = ScanRange {
+            start,
+            end,
+            ..range
+        };
+        let mut remaining = rows.iter_mut().peekable();
+        let mut points = 0;
+        let (right_stats, _) = right.scan(right_range, limit == 0, |input| {
+            let ScanInput::Point(point) = input else {
                 return Ok(ScanStep::Continue);
             };
-            push_limited(&mut out, project(p))?;
-            if out.len() == limit {
-                Ok(ScanStep::Stop)
-            } else {
-                Ok(ScanStep::Continue)
+
+            if points == MAX_ALIGNMENT_RIGHT_POINTS {
+                return Err(Error::Limit(format!(
+                    "LEFT JOIN right input exceeds {MAX_ALIGNMENT_RIGHT_POINTS} matching points"
+                )));
             }
+            points += 1;
+            while let Some(row) = remaining.peek_mut() {
+                if row.ts == point.ts {
+                    row.right = Some(point.value);
+                    remaining.next();
+                    break;
+                }
+                let before_point = if range.descending {
+                    row.ts > point.ts
+                } else {
+                    row.ts < point.ts
+                };
+                if !before_point {
+                    break;
+                }
+                remaining.next();
+            }
+            Ok(ScanStep::Continue)
         })?;
-        Ok((out, stats))
+        stats.add_scan(right_stats);
+        Ok((rows, stats))
     }
 
     pub fn aggregate(

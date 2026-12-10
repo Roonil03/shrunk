@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use shrunk::gen::{generate, Pattern};
 use shrunk::{
     Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, SelectCommand, SelectParam,
-    SelectRows, SelectStatement, DEFAULT_BLOCK_POINTS,
+    SelectRows, SelectStatement, SelectValue, DEFAULT_BLOCK_POINTS,
 };
 
 const MAX_GEN: usize = 16_000_000;
@@ -33,6 +33,7 @@ usage:
   shrunk query <db> --series NAME [--from MS] [--to MS] [--agg A] [--gt|--ge|--lt|--le|--eq|--ne X] [--every MS] [--limit N] [--csv] [--explain]
   shrunk select <db> 'SELECT * FROM series [WHERE ...] [ORDER BY timestamp DESC] [LIMIT N]' [--params N[,N...]] [--csv] [--explain]
   shrunk select <db> 'SELECT AVG(value) FROM series [WHERE ...] GROUP BY time_bucket(MS) [LIMIT N]' [--params N[,N...]] [--csv] [--explain]
+  shrunk select <db> 'SELECT * FROM left LEFT JOIN right USING (timestamp) [WHERE ...] [ORDER BY timestamp DESC] LIMIT N' [--params N[,N...]] [--csv] [--explain]
   shrunk select <db> 'EXPLAIN SELECT ...' [--params N[,N...]]
   shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
   shrunk retain <db> --since MS | --now MS --window MS
@@ -362,6 +363,7 @@ fn cmd_select(a: Args) -> Result<(), String> {
             SelectRows::Value(_) => emit("value"),
             SelectRows::TimestampValue(_) => emit("timestamp,value"),
             SelectRows::ValueTimestamp(_) => emit("value,timestamp"),
+            SelectRows::Aligned(_) => emit("timestamp,left_value,right_value"),
             SelectRows::Aggregate { function, .. } => emit(select_aggregate_name(*function)),
             SelectRows::Buckets { function, .. } => emit(format_args!(
                 "timestamp,{}",
@@ -381,6 +383,10 @@ fn cmd_select(a: Args) -> Result<(), String> {
         SelectRows::ValueTimestamp(rows) => {
             emit_rows(rows, |(v, ts)| emit(format_args!("{v}{sep}{ts}")))?
         }
+        SelectRows::Aligned(rows) => emit_rows(rows, |row| {
+            let right = row.right.map_or(SelectValue::Null, SelectValue::Number);
+            emit(format_args!("{}{sep}{}{sep}{right}", row.ts, row.left))
+        })?,
         SelectRows::Aggregate { value, .. } => emit_rows(value, emit)?,
         SelectRows::Buckets { rows, .. } => {
             emit_rows(rows, |(ts, v)| emit(format_args!("{ts}{sep}{v}")))?

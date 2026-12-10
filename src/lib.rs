@@ -23,7 +23,8 @@ pub use db::{
     Result, SeriesSummary, DEFAULT_BLOCK_POINTS, FORMAT_MAGIC, FORMAT_VERSION,
 };
 pub use select::{
-    SelectCommand, SelectParam, SelectPlan, SelectResult, SelectRows, SelectStatement, SelectValue,
+    AlignedRow, SelectCommand, SelectParam, SelectPlan, SelectResult, SelectRows, SelectStatement,
+    SelectValue,
 };
 
 /// One sample: a millisecond timestamp and an `f64` value.

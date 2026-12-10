@@ -13,6 +13,8 @@ pub use plan::SelectPlan;
 const MAX_SELECT_BYTES: usize = 64 * 1024;
 const MAX_SELECT_COMPARISONS: usize = 64;
 const MAX_WHERE_DEPTH: usize = 32;
+const MAX_ALIGNMENT_ROWS: usize = 4096;
+pub(crate) const MAX_ALIGNMENT_RIGHT_POINTS: usize = 4096;
 
 /// A numeric value supplied for a positional `?` in a SELECT statement.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +67,8 @@ pub enum SelectRows {
     Value(Vec<f64>),
     TimestampValue(Vec<Point>),
     ValueTimestamp(Vec<(f64, i64)>),
+    /// Timestamp, left value, and optional right value for each row of a left join.
+    Aligned(Vec<AlignedRow>),
     Aggregate {
         function: Agg,
         /// `None` means LIMIT 0. A NULL result is represented by `Some(SelectValue::Null)`.
@@ -75,6 +79,17 @@ pub enum SelectRows {
         function: Agg,
         rows: Vec<(i64, SelectValue)>,
     },
+}
+
+/// One exact timestamp alignment. A missing match is distinct from a stored NaN.
+#[derive(Clone, Copy, Debug)]
+pub struct AlignedRow {
+    /// The signed Unix millisecond timestamp shared by both values.
+    pub ts: i64,
+    /// The value from the left series.
+    pub left: f64,
+    /// The value from the right series, if it has a point at this timestamp.
+    pub right: Option<f64>,
 }
 
 /// The value in an aggregate result, including a bucket aggregate.
@@ -108,7 +123,7 @@ impl fmt::Display for SelectValue {
 }
 
 impl Db {
-    /// Executes a read-only SELECT over one series.
+    /// Executes a read-only SELECT over one series or an exact timestamp left join.
     ///
     /// Project `*`, `timestamp`, `value`, both columns, or a single aggregate
     /// (`COUNT(*)` or `SUM`, `MIN`, `MAX`, `AVG` of `value`). After
@@ -124,10 +139,16 @@ impl Db {
     /// in ascending order. Point rows also default to ascending order.
     /// Output timestamps are signed i64 milliseconds.
     ///
+    /// To align two series, use `SELECT * FROM left LEFT JOIN right USING (timestamp)`
+    /// with timestamp-only filters and a required `LIMIT` of 0 through 4096 rows.
+    /// Among points satisfying those filters within the emitted left timestamps'
+    /// inclusive span, the right series can contribute at most 4096 points.
+    /// A missing right match is returned as `None`.
+    ///
     /// # Errors
     ///
     /// Returns an error on unsupported syntax, unknown series, corrupt data, or
-    /// a result that exceeds the query row budget. Statements can be up to
+    /// a query that exceeds its row or right-side input budget. Statements can be up to
     /// 64 KiB long and contain up to 64 comparisons and 32 levels of nested
     /// WHERE parentheses.
     pub fn select(&self, sql: &str) -> Result<SelectResult> {
@@ -156,6 +177,7 @@ enum Projection {
 pub struct SelectStatement {
     projection: Projection,
     series: String,
+    right_series: Option<String>,
     start: i64,
     end: i64,
     predicates: Vec<Predicate>,
@@ -186,9 +208,14 @@ impl SelectStatement {
         Parser::new(sql, params)?.parse()
     }
 
-    /// The series name with any identifier quoting resolved.
+    /// The primary series name, with any identifier quoting resolved.
     pub fn series(&self) -> &str {
         &self.series
+    }
+
+    /// The right series of a left join, with any identifier quoting resolved.
+    pub fn right_series(&self) -> Option<&str> {
+        self.right_series.as_deref()
     }
 
     /// The optional maximum number of emitted rows.
@@ -218,6 +245,14 @@ impl SelectStatement {
         };
         let series = self.series();
         let limit = self.limit();
+        if let Some(right) = self.right_series() {
+            let (rows, stats) =
+                db.query_alignment(series, right, range, limit.expect("join limit"))?;
+            return Ok(SelectResult {
+                rows: SelectRows::Aligned(rows),
+                stats,
+            });
+        }
         let (rows, stats) = match self.projection {
             Projection::Timestamp => {
                 let (rows, stats) = db.query_projected(series, range, limit, |p| p.ts)?;
@@ -330,6 +365,14 @@ pub(crate) enum BlockMatch {
 }
 
 impl WhereExpr {
+    fn uses_value(&self) -> bool {
+        match self {
+            Self::Value(_) => true,
+            Self::And(children) | Self::Or(children) => children.iter().any(Self::uses_value),
+            Self::Time(_) | Self::ExcludeTime(_) => false,
+        }
+    }
+
     // An OR can leave gaps inside this hull. The residual keeps those gaps
     // and any value comparisons conditional on their original branch.
     fn time_bounds(&self) -> TimeBounds {
@@ -524,12 +567,32 @@ impl<'a> Parser<'a> {
 
     fn parse(mut self) -> Result<SelectStatement> {
         self.keyword("SELECT")?;
-        let projection = self.projection()?;
+        let star = self.take("*");
+        let projection = if star {
+            Projection::TimestampValue
+        } else {
+            self.projection()?
+        };
         self.keyword("FROM")?;
         let series = self.series_name()?;
+        let right_series = if self.take_keyword("LEFT") {
+            if !star {
+                return Err(self.error("LEFT JOIN requires SELECT *"));
+            }
+            self.keyword("JOIN")?;
+            let right = self.series_name()?;
+            self.keyword("USING")?;
+            self.symbol("(")?;
+            self.keyword("timestamp")?;
+            self.symbol(")")?;
+            Some(right)
+        } else {
+            None
+        };
         let mut query = SelectStatement {
             projection,
             series,
+            right_series,
             start: i64::MIN,
             end: i64::MAX,
             predicates: Vec::new(),
@@ -540,7 +603,11 @@ impl<'a> Parser<'a> {
             limit: None,
         };
         if self.take_keyword("WHERE") {
-            query.filter(self.where_or(0)?);
+            let expr = self.where_or(0)?;
+            if query.right_series.is_some() && expr.uses_value() {
+                return Err(self.error("LEFT JOIN WHERE can only compare timestamp"));
+            }
+            query.filter(expr);
             query.excluded.sort_unstable();
             query.excluded.dedup();
         }
@@ -575,6 +642,16 @@ impl<'a> Parser<'a> {
                     .limit()
                     .ok_or_else(|| self.error("expected a nonnegative integer limit"))?,
             );
+        }
+        if query.right_series.is_some() {
+            let limit = query
+                .limit
+                .ok_or_else(|| self.error("LEFT JOIN requires LIMIT"))?;
+            if limit > MAX_ALIGNMENT_ROWS {
+                return Err(Error::Limit(format!(
+                    "LEFT JOIN LIMIT exceeds {MAX_ALIGNMENT_ROWS} rows"
+                )));
+            }
         }
         self.take(";");
         if !self.rest.trim_start().is_empty() {
@@ -651,9 +728,6 @@ impl<'a> Parser<'a> {
     }
 
     fn projection(&mut self) -> Result<Projection> {
-        if self.take("*") {
-            return Ok(Projection::TimestampValue);
-        }
         match self.word().to_ascii_lowercase().as_str() {
             "timestamp" if self.take(",") => {
                 self.keyword("value")?;

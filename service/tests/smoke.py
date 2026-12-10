@@ -302,6 +302,21 @@ def exercise_select(server):
         sql = f"SELECT timestamp FROM raw WHERE {predicate} LIMIT 4"
         assert server.request(path, {"sql": sql})["rows"] == expected
 
+    server.request("/v1/write", {"series": "second", "points": [
+        {"ts": -1, "value": 8}, {"ts": 0, "value": 9}, {"ts": 10, "value": 10},
+    ]})
+    join = "SELECT * FROM raw LEFT JOIN second USING (timestamp)"
+    result = server.request(path, {"sql": join + " WHERE timestamp >= ? ORDER BY timestamp ASC LIMIT ?",
+                                   "params": [-1, 3]})
+    assert result["columns"] == ["timestamp", "left_value", "right_value"]
+    assert result["rows"] == [[-1, 1.5, 8.0], [0, 2.5, 9.0], [1, 2.5, None]]
+    assert result["stats"]["blocks_total"] == 3
+    server.request(path, {"sql": join + " LIMIT 1"}, auth=False, status=401)
+    server.request(path, {"sql": join + " LIMIT 4097"}, status=413)
+    server.request(path, {"sql": "SELECT * FROM raw LEFT JOIN absent USING (timestamp) LIMIT 0"}, status=404)
+    too_long = "b" * 1025
+    server.request(path, {"sql": f"SELECT * FROM raw LEFT JOIN {too_long} USING (timestamp) LIMIT 0"}, status=400)
+
     buckets = server.request(path, {
         "sql": "SELECT COUNT(*) FROM raw WHERE timestamp >= ? GROUP BY time_bucket(?) LIMIT ?",
         "params": [-10, 600, 3],
@@ -343,6 +358,12 @@ def exercise_select(server):
     assert result["columns"] == ["timestamp", "value"]
     assert result["rows"] == [[-(2**63), -0.0], [2**63 - 1, 4.0]]
     assert math.copysign(1.0, result["rows"][0][1]) == -1.0
+    server.request("/v1/write", {"series": "dense", "points": [
+        {"ts": ts, "value": 1} for ts in range(4097)
+    ]})
+    dense_join = "SELECT * FROM extreme LEFT JOIN dense USING (timestamp)"
+    server.request(path, {"sql": dense_join + " LIMIT 2"}, status=413)
+    assert server.request(path, {"sql": dense_join + " LIMIT 1"})["rows"] == [[-(2**63), -0.0, None]]
     server.request("/v1/write", {"series": "large", "points": [{"ts": 1, "value": 1e308}, {"ts": 2, "value": 1e308}]})
     assert server.request(path, {"sql": "SELECT sum(value) FROM large"})["rows"] == [["inf"]]
 
