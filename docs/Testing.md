@@ -159,6 +159,22 @@ typos
 actionlint
 ```
 
+## SELECT query microbenchmark
+
+```sh
+cargo test --locked --release --test shrunk select_query_benchmark -- --ignored --nocapture
+```
+
+The benchmark writes 131,072 generated CPU points into an in-memory database
+using the default 1,024-point blocks. It reports the median per-call time from
+seven batches for a filtered forward limit, a whole-series average, and a
+latest-ten query. The comparisons use the existing Rust query and aggregate
+methods, including a full scan followed by reversing and taking ten points for
+the latest rows. Database setup is outside the timed measurements.
+
+The benchmark checks that the descending SELECT decodes one block and skips
+127 by its limit, while the full average uses metadata from all 128 blocks.
+
 ## Reproducible compression benchmarks
 
 Build in release mode first:
