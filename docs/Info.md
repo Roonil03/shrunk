@@ -42,7 +42,7 @@ shrunk stats /tmp/cpu.db
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --agg avg --explain
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --gt 60 --limit 5
 shrunk query /tmp/cpu.db --series cpu --every 60000 --agg avg --csv --explain
-shrunk select /tmp/cpu.db 'SELECT timestamp, value FROM cpu WHERE value > 60 ORDER BY timestamp DESC LIMIT 5' --csv
+shrunk select /tmp/cpu.db "SELECT timestamp, value FROM cpu WHERE (value < 30 OR value > 60) AND timestamp >= '2023-11-14T22:13:20Z' ORDER BY timestamp DESC LIMIT 5" --csv
 shrunk rollup /tmp/cpu.db --series cpu --target cpu.minute --every 60000 --agg avg
 shrunk delete /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000059999
 shrunk retain /tmp/cpu.db --now 1700086400000 --window 86400000
@@ -85,7 +85,8 @@ aggregate states.
 
 `select` reads one series. Pass the whole statement as one argument, as in the
 CLI example above. It can project timestamp and value columns or return a
-single aggregate. Use `WHERE` to combine comparisons with `AND`, and
+single aggregate. Use `AND` and `OR` in `WHERE` to combine comparisons.
+`AND` binds more tightly than `OR`. Use parentheses to group expressions and
 `ORDER BY timestamp DESC LIMIT n` to find the latest matching points.
 
 Timestamp comparisons accept signed 64-bit Unix milliseconds or single-quoted
@@ -95,11 +96,16 @@ Gregorian calendar extended to years 0001 through 9999. If present, the
 fraction contains exactly three digits. UTC offsets and leap seconds are
 rejected. Returned timestamps are always integer milliseconds.
 
-The statement may be up to 64 KiB with up to 64 comparisons. `LIMIT 0`
-returns zero rows. Rows use space-separated columns by default. `--csv`
-adds a header and uses commas, and `--explain` writes query statistics to
-stderr. See the [SELECT query microbenchmark](Testing.md#select-query-microbenchmark)
-for the block-skip and metadata fast paths.
+Comparisons use `=`, `!=`, `<>`, `<`, `<=`, `>`, or `>=`. Write value bounds
+as finite numbers. A stored
+NaN satisfies `!=` and `<>` and fails the other comparisons.
+
+Statements allow up to 64 KiB, 64 comparisons, and 32 levels of nested
+WHERE parentheses. `LIMIT 0` returns zero rows. Rows use space-separated
+columns by default. `--csv` adds a header and uses commas, and `--explain`
+writes query statistics to stderr. See the
+[SELECT query microbenchmark](Testing.md#select-query-microbenchmark) for
+block skipping and metadata aggregates.
 
 #### Paginating point rows
 
@@ -107,8 +113,9 @@ Pair `ORDER BY timestamp` with `LIMIT` and include the timestamp in the
 projection. For the next page, use the last returned timestamp as an exclusive
 bound with `timestamp < last_timestamp` for descending order or
 `timestamp > last_timestamp` for ascending order. Keep the same order and
-filters throughout. Each timestamp is unique within a series, so it is
-sufficient as the cursor.
+filters throughout. Group an OR expression with parentheses before joining it
+to the cursor bound with AND. Each timestamp is unique within a series, so
+it is sufficient as the cursor.
 
 ```sh
 db=$(mktemp -d)/cpu.db
