@@ -67,6 +67,22 @@ cargo test codec::tests::randomized_roundtrips_for_every_codec
 cargo test --test integration wal
 ```
 
+## Website demo tests
+
+The hosted demo has its own Node test suite:
+
+```sh
+cd site && npm test
+npm run typecheck
+```
+
+The archive tests use a local `redis-server` (or `REDIS_SERVER_BIN`). The demo's
+upstream readers — the NOAA feed and the archive Redis REST adapter — parse
+responses through a bounded reader in `site/demo/http.mjs` that rejects bodies
+beyond a byte budget before parsing (`maxFeedBytes` for the feed,
+`ARCHIVE_LIMITS.maxResponseBytes` for Redis REST), so an anomalous upstream
+fails through the demo's normal error paths.
+
 Legacy format fixtures live in `tests/fixtures/`:
 
 - `v1.shrunk`: a v1 database used by the migration test.
@@ -184,6 +200,22 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 typos
 actionlint
 ```
+
+## SELECT query microbenchmark
+
+```sh
+cargo test --locked --release --test shrunk select_query_benchmark -- --ignored --nocapture
+```
+
+The benchmark writes 131,072 generated CPU points into an in-memory database
+using the default 1,024-point blocks. It reports the median per-call time from
+seven batches for a filtered forward limit, a whole-series average, and a
+latest-ten query. The comparisons use the existing Rust query and aggregate
+methods, including a full scan followed by reversing and taking ten points for
+the latest rows. Database setup is outside the timed measurements.
+
+The benchmark checks that the descending SELECT decodes one block and skips
+127 by its limit, while the full average uses metadata from all 128 blocks.
 
 ## Reproducible compression benchmarks
 

@@ -13,6 +13,8 @@ shrunk query <db> --series NAME [--from MS] [--to MS]
               [--gt X|--ge X|--lt X|--le X|--eq X|--ne X]
               [--every MS] [--limit N] [--csv] [--explain]
 
+shrunk select <db> '<SELECT statement>' [--csv] [--explain]
+
 shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
 shrunk retain <db> --since MS
 shrunk retain <db> --now MS --window MS
@@ -40,6 +42,7 @@ shrunk stats /tmp/cpu.db
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --agg avg --explain
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --gt 60 --limit 5
 shrunk query /tmp/cpu.db --series cpu --every 60000 --agg avg --csv --explain
+shrunk select /tmp/cpu.db 'SELECT timestamp, value FROM cpu WHERE value > 60 ORDER BY timestamp DESC LIMIT 5' --csv
 shrunk rollup /tmp/cpu.db --series cpu --target cpu.minute --every 60000 --agg avg
 shrunk delete /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000059999
 shrunk retain /tmp/cpu.db --now 1700086400000 --window 86400000
@@ -78,6 +81,19 @@ rebuilding. A rollup cannot be safely averaged again without retaining each
 bucket's source count; the stored points are aggregate values, not weighted
 aggregate states.
 
+### SELECT
+
+`select` reads one series. Pass the whole statement as one argument, as in the
+CLI example above. It can project timestamp and value columns or return a
+single aggregate. Use `WHERE` to combine comparisons with `AND`, and
+`ORDER BY timestamp DESC LIMIT n` to find the latest matching points.
+
+The statement may be up to 64 KiB with up to 64 comparisons. `LIMIT 0`
+returns zero rows. Rows use space-separated columns by default. `--csv`
+adds a header and uses commas, and `--explain` writes query statistics to
+stderr. See the [SELECT query microbenchmark](Testing.md#select-query-microbenchmark)
+for the block-skip and metadata fast paths.
+
 ## Library
 
 ```rust
@@ -108,6 +124,11 @@ println!("{} hot points", hot.points.len());
 
 let avg = db.aggregate("cpu", 0, i64::MAX, Agg::Avg, None).unwrap();
 println!("avg = {:?}", avg.value);
+
+let latest = db
+    .select("SELECT timestamp FROM cpu WHERE value >= 50 ORDER BY timestamp DESC LIMIT 5")
+    .unwrap();
+println!("latest = {:?}", latest.rows);
 ```
 
 Writes must be strictly increasing per series. A point older than the last one
