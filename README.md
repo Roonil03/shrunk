@@ -159,5 +159,7 @@ shrunk is available under the [MIT License](LICENSE). You can use, modify, and
 redistribute it in open source or commercial products. Include the copyright
 and permission notices in all copies or substantial portions of the software.
 
-The [Beijing PM2.5 benchmark data](docs/Testing.md#real-sensor-benchmark)
-remains under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+For earlier versions, check the license included with that revision. Third-party
+dependencies keep their own licenses. The
+[Beijing PM2.5 benchmark data](docs/Testing.md#real-sensor-benchmark) remains
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
