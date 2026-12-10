@@ -1976,6 +1976,7 @@ fn select_alignment_caps_right_candidates_within_the_emitted_left_span() {
 
 #[test]
 fn select_alignment_cli_distinguishes_nan_and_null() {
+    let _guard = WAL_REOPEN.read().unwrap();
     let dir = TempDir::new("select-alignment");
     let path = dir.p("aligned.shrunk");
     let mut db = Db::with_block_size(1);
