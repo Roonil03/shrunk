@@ -98,20 +98,31 @@ class Server:
             self.stop()
         self.temp.cleanup()
 
-    def request(self, path, body=None, status=200, auth=True, raw=None, content_type="application/json", method=None):
+    def request(self, path, body=None, status=200, auth=True, raw=None, content_type="application/json", method=None,
+                retry_busy_until=None):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method=method)
         if auth:
             request.add_header("Authorization", "Bearer " + TOKEN)
         if data is not None:
             request.add_header("Content-Type", content_type)
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                actual = response.status
-                payload = response.read()
-        except urllib.error.HTTPError as error:
-            actual = error.code
-            payload = error.read()
+        while True:
+            timeout = 30
+            if retry_busy_until is not None:
+                timeout = retry_busy_until - time.monotonic()
+                assert timeout > 0, "timed out waiting for retention to release the database"
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    actual = response.status
+                    payload = response.read()
+            except urllib.error.HTTPError as error:
+                actual = error.code
+                payload = error.read()
+                if (retry_busy_until is not None and actual == 503
+                        and json.loads(payload)["error"]["code"] == "busy"):
+                    time.sleep(0.02)
+                    continue
+            break
         assert actual == status, (path, actual, status, payload)
         return json.loads(payload)
 
@@ -365,9 +376,14 @@ def exercise_retention_policy(server):
     assert server.request("/v1/query", {"series": "policy"})["points"] == [future]
     fresh = {"ts": time.time_ns() // 1_000_000, "value": 3.0}
     server.request("/v1/write", {"series": "aging", "points": [fresh]})
-    assert server.request("/v1/query", {"series": "aging"})["points"] == [fresh]
+    # The periodic sweep can briefly occupy the only available operation slot.
     deadline = time.monotonic() + 10
-    while server.request("/v1/query", {"series": "aging"})["points"]:
+
+    def aging_points():
+        return server.request("/v1/query", {"series": "aging"}, retry_busy_until=deadline)["points"]
+
+    assert aging_points() == [fresh]
+    while aging_points():
         assert time.monotonic() < deadline, "periodic retention did not expire the sample"
         time.sleep(0.1)
     assert server.request("/v1/query", {"series": "policy"})["points"] == [future]
