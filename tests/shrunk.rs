@@ -1810,14 +1810,17 @@ fn select_alignment_matches_exact_reference_for_windows_and_orders() {
             )
         })
         .collect();
-    let windows: [(&str, fn(i64) -> bool); 3] = [
-        ("timestamp >= -9223372036854775808", |_| true),
+    let windows = [
+        (
+            "timestamp >= -9223372036854775808",
+            (|_| true) as fn(i64) -> bool,
+        ),
         ("timestamp >= -220 AND timestamp <= 105", |ts| {
             (-220..=105).contains(&ts)
         }),
         (
             "(timestamp < -200 OR timestamp >= 100) AND timestamp <> 105",
-            |ts| (ts < -200 || ts >= 100) && ts != 105,
+            |ts| !(-200..100).contains(&ts) && ts != 105,
         ),
     ];
 
@@ -2002,6 +2005,19 @@ fn select_alignment_cli_distinguishes_nan_and_null() {
         "timestamp,left_value,right_value\n2,2,null\n-1,1,NaN\n"
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("blocks: 3 total"));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_shrunk"))
+        .arg("select")
+        .arg(dir.p("absent.shrunk"))
+        .args(["EXPLAIN SELECT * FROM a LEFT JOIN b USING (timestamp) LIMIT 3"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let plan = String::from_utf8(output.stdout).unwrap();
+    assert!(plan.contains("left join: \"b\" USING (timestamp)"));
+    assert!(plan.contains("projection: timestamp, left_value, right_value"));
+    assert!(plan.contains("right input limit: 4096 points"));
+    assert!(plan.contains("merge by exact timestamp"));
 }
 
 #[test]

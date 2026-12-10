@@ -316,6 +316,11 @@ def exercise_select(server):
     server.request(path, {"sql": "SELECT * FROM raw LEFT JOIN absent USING (timestamp) LIMIT 0"}, status=404)
     too_long = "b" * 1025
     server.request(path, {"sql": f"SELECT * FROM raw LEFT JOIN {too_long} USING (timestamp) LIMIT 0"}, status=400)
+    server.request(path, {"sql": f"EXPLAIN SELECT * FROM raw LEFT JOIN {too_long} USING (timestamp) LIMIT 0"}, status=400)
+    plan = server.request(path, {"sql": "EXPLAIN " + join + " LIMIT 3"})
+    assert set(plan) == {"plan"}
+    assert 'left join: "second" USING (timestamp)' in plan["plan"]
+    assert "right input limit: 4096 points" in plan["plan"]
 
     buckets = server.request(path, {
         "sql": "SELECT COUNT(*) FROM raw WHERE timestamp >= ? GROUP BY time_bucket(?) LIMIT ?",

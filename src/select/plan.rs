@@ -1,6 +1,6 @@
 use std::fmt::{self, Display, Formatter};
 
-use super::{Projection, SelectStatement, TimeBounds, WhereExpr};
+use super::{Projection, SelectStatement, TimeBounds, WhereExpr, MAX_ALIGNMENT_RIGHT_POINTS};
 use crate::{Agg, Predicate};
 
 /// The scan and remaining work for a parsed SELECT, before inspecting data.
@@ -10,18 +10,31 @@ pub struct SelectPlan<'a>(pub(super) &'a SelectStatement);
 impl Display for SelectPlan<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let query = self.0;
-        let projection = match query.projection {
-            Projection::Timestamp => "timestamp",
-            Projection::Value => "value",
-            Projection::TimestampValue => "timestamp, value",
-            Projection::ValueTimestamp => "value, timestamp",
-            Projection::Aggregate(Agg::Count) => "count(*)",
-            Projection::Aggregate(Agg::Sum) => "sum(value)",
-            Projection::Aggregate(Agg::Min) => "min(value)",
-            Projection::Aggregate(Agg::Max) => "max(value)",
-            Projection::Aggregate(Agg::Avg) => "avg(value)",
+        let right = query.right_series();
+        let projection = match (right, &query.projection) {
+            (Some(_), _) => "timestamp, left_value, right_value",
+            (_, Projection::Timestamp) => "timestamp",
+            (_, Projection::Value) => "value",
+            (_, Projection::TimestampValue) => "timestamp, value",
+            (_, Projection::ValueTimestamp) => "value, timestamp",
+            (_, Projection::Aggregate(Agg::Count)) => "count(*)",
+            (_, Projection::Aggregate(Agg::Sum)) => "sum(value)",
+            (_, Projection::Aggregate(Agg::Min)) => "min(value)",
+            (_, Projection::Aggregate(Agg::Max)) => "max(value)",
+            (_, Projection::Aggregate(Agg::Avg)) => "avg(value)",
         };
         writeln!(f, "series: {:?}", query.series())?;
+        if let Some(right) = right {
+            writeln!(f, "left join: {right:?} USING (timestamp)")?;
+            writeln!(
+                f,
+                "right scan: same timestamp filters within the emitted left timestamp span"
+            )?;
+            writeln!(
+                f,
+                "right input limit: {MAX_ALIGNMENT_RIGHT_POINTS} points (error on excess)"
+            )?;
+        }
         if let Some(width) = query.bucket_width {
             writeln!(f, "projection: timestamp, {projection}")?;
             writeln!(
@@ -69,7 +82,11 @@ impl Display for SelectPlan<'_> {
             }
         } else {
             writeln!(f, "aggregate metadata: unused (point projection)")?;
-            "project matching points"
+            if right.is_some() {
+                "merge by exact timestamp and output null for missing right values"
+            } else {
+                "project matching points"
+            }
         };
         write!(
             f,
