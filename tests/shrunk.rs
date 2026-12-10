@@ -1498,6 +1498,7 @@ fn select_rejects_invalid_parameters_and_numeric_tokens() {
 
 #[test]
 fn select_cli_numeric_parameters() {
+    let _guard = WAL_REOPEN.read().unwrap();
     let dir = TempDir::new("select-params");
     let path = dir.p("select.shrunk");
     let mut db = Db::new();
