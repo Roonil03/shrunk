@@ -552,7 +552,7 @@ fn select_combined_predicates_match_full_scan() {
             (p.ts < 0 || p.value == 3.0) && p.ts > 0
         }),
         (
-            "(timestamp <= -3 AND value > -1) oR (timestamp >= 1 aNd value < 5)",
+            "(timestamp <= -3 AND value > -1) oR (timestamp >= 1 And value < 5)",
             |p| (p.ts <= -3 && p.value > -1.0) || (p.ts >= 1 && p.value < 5.0),
         ),
         (
