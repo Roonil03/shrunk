@@ -1305,6 +1305,7 @@ fn select_bucket_query_benchmark() {
 
 #[test]
 fn select_buckets_cli_formats_timestamps_and_typed_values() {
+    let _guard = WAL_REOPEN.read().unwrap();
     let dir = TempDir::new("select-buckets");
     let path = dir.p("select.shrunk");
     let mut db = Db::new();
