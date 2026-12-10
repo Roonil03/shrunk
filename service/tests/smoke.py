@@ -284,6 +284,13 @@ def exercise_select(server):
     assert server.request(path, {"sql": "SELECT timestamp FROM raw ORDER BY timestamp DESC LIMIT 2"})["rows"] == [[2047], [2046]]
     assert server.request(path, {"sql": "SELECT * FROM raw LIMIT 0"})["rows"] == []
 
+    for predicate, expected in (
+        ("timestamp = -1 OR timestamp >= 2046 AND value > 3", [[-1], [2046], [2047]]),
+        ("(timestamp = -1 OR timestamp >= 2046) AND value > 3", [[2046], [2047]]),
+    ):
+        sql = f"SELECT timestamp FROM raw WHERE {predicate} LIMIT 4"
+        assert server.request(path, {"sql": sql})["rows"] == expected
+
     buckets = server.request(path, {
         "sql": "SELECT COUNT(*) FROM raw WHERE timestamp >= ? GROUP BY time_bucket(?) LIMIT ?",
         "params": [-10, 600, 3],

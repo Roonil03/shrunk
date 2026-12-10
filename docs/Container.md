@@ -194,8 +194,9 @@ library's NaN semantics. See
 ### Read-only SELECT
 
 `POST /v1/select` executes one read-only statement. It supports point projections
-or an aggregate over one series, comparisons joined by `AND`, point ordering by
-timestamp, and fixed-width time buckets for aggregates. Each point or bucket
+or an aggregate over one series, point ordering by timestamp, and fixed-width
+time buckets for aggregates. In `WHERE`, `AND` binds more tightly than `OR`.
+Use parentheses to change the grouping, up to 32 levels deep. Each point or bucket
 statement needs an explicit `LIMIT` from 0 to 100,000. An ungrouped aggregate
 returns one row, or zero rows with `LIMIT 0`. Statements can be at most 64 KiB
 long and contain up to 64 comparisons. See the [SELECT grammar](Info.md#select).
@@ -369,6 +370,16 @@ cargo test --manifest-path service/Cargo.toml --all-targets --locked
 python3 service/tests/smoke.py --binary service/target/debug/shrunk-server
 export SHRUNK_TOKEN="$(openssl rand -hex 32)"
 SHRUNK_DATA_DIR=./data cargo run --manifest-path service/Cargo.toml --locked
+```
+
+To measure SELECT latency locally, run the optional benchmark against a release
+build. It loads 65,536 points into a temporary database and reuses one HTTP
+connection. For each query it discards 30 warmups and reports p50 and p95
+round-trip times for 300 requests, excluding client-side JSON parsing.
+
+```sh
+cargo build --manifest-path service/Cargo.toml --locked --release
+python3 -B service/tests/measure_select.py --binary service/target/release/shrunk-server
 ```
 
 The native server defaults to `127.0.0.1:8080` and `./data`; the image sets
