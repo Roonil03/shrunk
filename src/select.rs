@@ -6,6 +6,10 @@ use crate::block::Block;
 use crate::db::ScanRange;
 use crate::{Agg, Db, Error, Point, Predicate, QueryStats, Result};
 
+mod plan;
+
+pub use plan::SelectPlan;
+
 const MAX_SELECT_BYTES: usize = 64 * 1024;
 const MAX_SELECT_COMPARISONS: usize = 64;
 const MAX_WHERE_DEPTH: usize = 32;
@@ -18,6 +22,33 @@ pub enum SelectParam {
     Integer(i64),
     /// Floating-point value for `value` comparisons. It must be finite.
     Real(f64),
+}
+
+/// A SELECT to execute or an EXPLAIN SELECT to describe without a database.
+#[derive(Debug)]
+pub enum SelectCommand {
+    Select(SelectStatement),
+    Explain(SelectStatement),
+}
+
+impl SelectCommand {
+    /// Parses SELECT or EXPLAIN SELECT with the same grammar and bindings.
+    /// The 64 KiB statement limit includes the optional EXPLAIN keyword.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SelectStatement::parse`] for SELECT syntax
+    /// and parameter validation.
+    pub fn parse(sql: &str, params: &[SelectParam]) -> Result<Self> {
+        let mut parser = Parser::new(sql, params)?;
+        let explain = parser.take_keyword("EXPLAIN");
+        let statement = parser.parse()?;
+        if explain {
+            Ok(Self::Explain(statement))
+        } else {
+            Ok(Self::Select(statement))
+        }
+    }
 }
 
 /// Projected rows and storage work performed by a SELECT statement.
@@ -152,16 +183,7 @@ impl SelectStatement {
     /// parameters. Statements can be up to 64 KiB and contain up to 64
     /// comparisons and 32 levels of nested WHERE parentheses.
     pub fn parse(sql: &str, params: &[SelectParam]) -> Result<Self> {
-        if sql.len() > MAX_SELECT_BYTES {
-            return Err(Error::Limit("SELECT statement exceeds 64 KiB".into()));
-        }
-        if params.len() > Self::MAX_PARAMS {
-            return Err(Error::Limit(format!(
-                "SELECT exceeds {} parameters",
-                Self::MAX_PARAMS
-            )));
-        }
-        Parser::new(sql, params).parse()
+        Parser::new(sql, params)?.parse()
     }
 
     /// The series name with any identifier quoting resolved.
@@ -177,6 +199,11 @@ impl SelectStatement {
     /// Whether the statement projects a single ungrouped aggregate.
     pub fn is_scalar(&self) -> bool {
         matches!(self.projection, Projection::Aggregate(_)) && self.bucket_width.is_none()
+    }
+
+    /// Describes the plan without looking up the series or scanning any data.
+    pub fn plan(&self) -> SelectPlan<'_> {
+        SelectPlan(self)
     }
 
     /// Executes the statement against the given database.
@@ -476,14 +503,23 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(sql: &'a str, params: &'a [SelectParam]) -> Self {
-        Self {
+    fn new(sql: &'a str, params: &'a [SelectParam]) -> Result<Self> {
+        if sql.len() > MAX_SELECT_BYTES {
+            return Err(Error::Limit("SELECT statement exceeds 64 KiB".into()));
+        }
+        if params.len() > SelectStatement::MAX_PARAMS {
+            return Err(Error::Limit(format!(
+                "SELECT exceeds {} parameters",
+                SelectStatement::MAX_PARAMS
+            )));
+        }
+        Ok(Self {
             len: sql.len(),
             rest: sql,
             params,
             next_param: 0,
             comparisons: 0,
-        }
+        })
     }
 
     fn parse(mut self) -> Result<SelectStatement> {

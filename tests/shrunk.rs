@@ -8,7 +8,7 @@ use std::sync::RwLock;
 use shrunk::bits::{BitReader, BitWriter};
 use shrunk::gen::{generate, Pattern};
 use shrunk::{
-    Agg, Block, Codec, Db, Error, Point, Predicate, Query, SelectParam, SelectRows,
+    Agg, Block, Codec, Db, Error, Point, Predicate, Query, SelectCommand, SelectParam, SelectRows,
     SelectStatement, SelectValue, FORMAT_MAGIC, FORMAT_VERSION,
 };
 
@@ -1544,6 +1544,185 @@ fn select_cli_numeric_parameters() {
         let invalid = run(sql, params);
         assert!(!invalid.status.success(), "{params}");
         assert!(invalid.stdout.is_empty(), "{params}");
+    }
+}
+
+#[test]
+#[ignore = "release query microbenchmark"]
+fn select_explain_benchmark() {
+    use std::hint::black_box;
+
+    let select = "SELECT AVG(value) FROM cpu WHERE timestamp >= ? AND timestamp != ?
+        AND (timestamp < 1024 OR (timestamp > 2048 AND value > ?))
+        GROUP BY time_bucket(?) LIMIT ?";
+    let explain = format!("EXPLAIN {select}");
+    let params = [
+        SelectParam::Integer(512),
+        SelectParam::Integer(600),
+        SelectParam::Real(55.5),
+        SelectParam::Integer(4096),
+        SelectParam::Integer(4),
+    ];
+    measure_query("parse and bind SELECT", 40_000, || {
+        SelectStatement::parse(black_box(select), black_box(&params)).unwrap()
+    });
+    measure_query("parse, bind and format EXPLAIN SELECT", 40_000, || {
+        let SelectCommand::Explain(statement) =
+            SelectCommand::parse(black_box(&explain), black_box(&params)).unwrap()
+        else {
+            panic!("expected EXPLAIN");
+        };
+        statement.plan().to_string()
+    });
+}
+
+#[test]
+fn select_explain_shows_bound_scan_and_residual_filters() {
+    let SelectCommand::Explain(statement) = SelectCommand::parse(
+        "  explain SELECT value, timestamp FROM \"cpu.temp\" WHERE
+             (timestamp < ? OR (timestamp > 20 AND value < 0))
+             AND timestamp > '1970-01-01T00:00:00.002Z' AND timestamp <= 30
+             AND timestamp != 25 AND timestamp <> 25 AND value >= ?
+             ORDER BY timestamp DESC LIMIT ?;",
+        &[
+            SelectParam::Integer(10),
+            SelectParam::Real(-1.25),
+            SelectParam::Integer(4),
+        ],
+    )
+    .unwrap() else {
+        panic!("expected EXPLAIN");
+    };
+    assert_eq!(
+        statement.plan().to_string(),
+        concat!(
+            "series: \"cpu.temp\"\n",
+            "projection: value, timestamp\n",
+            "scan order: timestamp DESC (pending points, then compressed blocks)\n",
+            "limit: 4 rows\n",
+            "timestamp hull (inclusive ms): [3, 30]\n",
+            "timestamp exclusions: [25]\n",
+            "value filters: value >= -1.25\n",
+            "residual filter: (timestamp in [-9223372036854775808, 9] OR ",
+            "(timestamp in [21, 9223372036854775807] AND value < 0.0))\n",
+            "aggregate metadata: unused (point projection)\n",
+            "per-point work: decode remaining blocks, check filters on decoded and pending points, ",
+            "project matching points",
+        )
+    );
+    let union = SelectStatement::parse(
+        "SELECT COUNT(*) FROM cpu WHERE timestamp = 20 OR (timestamp > 40 AND timestamp < 45)",
+        &[],
+    )
+    .unwrap();
+    assert!(union
+        .plan()
+        .to_string()
+        .contains("(inclusive ms): [20, 44]"));
+}
+
+#[test]
+fn select_explain_metadata_conditions_and_empty_scans() {
+    let plan = |sql| SelectStatement::parse(sql, &[]).unwrap().plan().to_string();
+    let grouped = plan(
+        "SELECT AVG(value) FROM cpu WHERE timestamp <> 25 AND (value < 0 OR timestamp = 15)
+         GROUP BY time_bucket(10) LIMIT 2",
+    );
+    for expected in [
+        "projection: timestamp, avg(value)",
+        "grouping: time_bucket(10 ms), aligned to timestamp 0",
+        "requires full block coverage within the hull",
+        "no timestamp exclusion within the block",
+        "residual filter proven true for the whole block",
+        "block contained in one bucket",
+        "stored sum available",
+        "aggregate matching points by bucket",
+    ] {
+        assert!(grouped.contains(expected), "{expected}: {grouped}");
+    }
+    assert!(plan("SELECT MIN(value) FROM cpu").contains("block without NaNs"));
+    assert!(plan("SELECT COUNT(*) FROM cpu WHERE value > 2")
+        .contains("aggregate metadata: disabled by pushed value filters"));
+    let empty = plan("SELECT SUM(value) FROM cpu WHERE timestamp > 9223372036854775807");
+    assert!(empty.contains("timestamp hull (inclusive ms): empty"));
+    for plan in [empty, plan("SELECT COUNT(*) FROM cpu LIMIT 0")] {
+        assert!(plan.contains("aggregate metadata: unused (no scan)"));
+        assert!(plan.contains("per-point work: none"));
+    }
+}
+
+#[test]
+fn select_explain_shares_validation_and_escapes_series_names() {
+    for (sql, params) in [
+        ("EXPLAIN ANALYZE SELECT * FROM cpu", &[][..]),
+        ("EXPLAIN DELETE FROM cpu", &[]),
+        ("EXPLAIN EXPLAIN SELECT * FROM cpu", &[]),
+        ("EXPLAIN SELECT * FROM cpu; SELECT * FROM other", &[]),
+        ("EXPLAIN SELECT * FROM cpu WHERE timestamp >= ?", &[]),
+        (
+            "EXPLAIN SELECT * FROM cpu WHERE timestamp >= ?",
+            &[SelectParam::Real(1.0)],
+        ),
+        ("EXPLAIN SELECT * FROM cpu", &[SelectParam::Integer(1)]),
+    ] {
+        assert!(SelectCommand::parse(sql, params).is_err(), "{sql}");
+    }
+    let oversized = format!("EXPLAIN SELECT * FROM \"{}\"", "x".repeat(64 * 1024));
+    assert!(matches!(
+        SelectCommand::parse(&oversized, &[]),
+        Err(Error::Limit(_))
+    ));
+    assert!(SelectStatement::parse("EXPLAIN SELECT * FROM cpu", &[]).is_err());
+    assert!(Db::new().select("EXPLAIN SELECT * FROM cpu").is_err());
+
+    let statement = SelectStatement::parse("SELECT * FROM \"a\n\u{1b}[31mb\"", &[]).unwrap();
+    let plan = statement.plan().to_string();
+    assert_eq!(plan.lines().next(), Some(r#"series: "a\n\u{1b}[31mb""#));
+    assert!(!plan.contains('\u{1b}'));
+}
+
+#[test]
+fn select_explain_cli_never_opens_or_creates_database() {
+    let dir = TempDir::new("select-explain");
+    let path = dir.p("metrics.db");
+    let wal = dir.p("metrics.db.wal");
+    let run = |sql, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shrunk"))
+            .arg("select")
+            .arg(&path)
+            .arg(sql)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let sql = "EXPLAIN SELECT timestamp FROM missing WHERE timestamp > ? LIMIT ?";
+    let params = &["--params", "10,4"];
+    let plan = run(sql, params);
+    assert!(plan.status.success(), "{:?}", plan.stderr);
+    assert!(plan.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("timestamp hull (inclusive ms): [11,"));
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+
+    let mut writer = Db::open_rw(&path).unwrap();
+    writer.append("other", &[Point::new(10, 2.0)]).unwrap();
+    fs::write(&path, b"corrupt snapshot").unwrap();
+    let before = fs::read(&wal).unwrap();
+    assert!(!run("SELECT timestamp FROM other", &[]).status.success());
+    let output = run(sql, params);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, plan.stdout);
+    assert_eq!(fs::read(&path).unwrap(), b"corrupt snapshot");
+    assert_eq!(fs::read(&wal).unwrap(), before);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+
+    for args in [
+        &["--params", "10"][..],
+        &["--params", "10,4", "--csv"],
+        &["--params", "10,4", "--explain"],
+    ] {
+        let invalid = run(sql, args);
+        assert!(!invalid.status.success());
+        assert!(invalid.stdout.is_empty());
     }
 }
 

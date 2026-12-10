@@ -14,6 +14,7 @@ shrunk query <db> --series NAME [--from MS] [--to MS]
               [--every MS] [--limit N] [--csv] [--explain]
 
 shrunk select <db> '<SELECT statement>' [--params N[,N...]] [--csv] [--explain]
+shrunk select <db> 'EXPLAIN SELECT ...' [--params N[,N...]]
 
 shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
 shrunk retain <db> --since MS
@@ -107,6 +108,26 @@ columns by default. `--csv` adds a header and uses commas, and `--explain`
 writes query statistics to stderr. See the
 [SELECT query microbenchmark](Testing.md#select-query-microbenchmark) for
 block skipping and metadata aggregates.
+
+#### EXPLAIN SELECT
+
+```sh
+shrunk select /tmp/cpu.db \
+  'EXPLAIN SELECT AVG(value) FROM cpu WHERE timestamp >= ? GROUP BY time_bucket(?) LIMIT ?' \
+  --params 1700000000000,60000,5
+```
+
+`EXPLAIN SELECT` uses the same grammar and bindings as `SELECT`. It prints the
+projection, scan order, row limit, inclusive timestamp hull, timestamp
+exclusions, pushed value filters, and any residual Boolean expression. For an
+aggregate it describes when compressed block metadata can supply the result and
+what work remains for decoded and pending points. The plan describes possible
+work. Actual block and point counts are available from `SELECT ... --explain`
+after execution.
+
+The CLI accepts a database path in the usual position and returns the plan
+without opening it or checking if the series exists. `EXPLAIN ANALYZE` is
+unsupported. The `--csv` and `--explain` flags apply to executing SELECT.
 
 #### Grouped aggregates
 
@@ -227,6 +248,11 @@ let statement = SelectStatement::parse(
 let latest = statement.execute(&db).unwrap();
 println!("latest = {:?}", latest.rows);
 ```
+
+`SelectStatement::plan()` describes a parsed statement without a `Db`.
+For a caller that accepts both SQL commands, `SelectCommand::parse` returns
+`SelectCommand::Select` or `SelectCommand::Explain`, each with its parsed
+`SelectStatement`.
 
 Writes must be strictly increasing per series. A point older than the last one
 is rejected with `Error::OutOfOrder`; an equal timestamp is rejected with

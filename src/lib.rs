@@ -22,7 +22,9 @@ pub use db::{
     Agg, AggResult, CodecStat, Db, DeleteResult, Error, Predicate, Query, QueryResult, QueryStats,
     Result, SeriesSummary, DEFAULT_BLOCK_POINTS, FORMAT_MAGIC, FORMAT_VERSION,
 };
-pub use select::{SelectParam, SelectResult, SelectRows, SelectStatement, SelectValue};
+pub use select::{
+    SelectCommand, SelectParam, SelectPlan, SelectResult, SelectRows, SelectStatement, SelectValue,
+};
 
 /// One sample: a millisecond timestamp and an `f64` value.
 #[derive(Clone, Copy, Debug)]

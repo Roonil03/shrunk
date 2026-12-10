@@ -201,6 +201,17 @@ same number of blocks. It also measures parsing separately from the scan.
 cargo test --locked --release --test shrunk select_parameter_query_benchmark -- --ignored --nocapture
 ```
 
+The plan-only benchmark binds five parameters for a grouped average with a
+timestamp exclusion and an `OR` expression. It measures parsing and binding
+SELECT, then parsing, binding, and formatting its EXPLAIN SELECT plan. Neither
+case constructs a database. Two release runs on Linux x86-64 (Core i5-8265U,
+Rust 1.99.1) measured 1.29–1.31 µs to parse and bind SELECT and 2.37–2.43 µs
+to parse, bind, and format EXPLAIN SELECT.
+
+```sh
+cargo test --locked --release --test shrunk select_explain_benchmark -- --ignored --nocapture
+```
+
 ## Reproducible compression benchmarks
 
 Build in release mode first:

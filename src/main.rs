@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use shrunk::gen::{generate, Pattern};
 use shrunk::{
-    Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, SelectParam, SelectRows,
-    SelectStatement, DEFAULT_BLOCK_POINTS,
+    Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, SelectCommand, SelectParam,
+    SelectRows, SelectStatement, DEFAULT_BLOCK_POINTS,
 };
 
 const MAX_GEN: usize = 16_000_000;
@@ -33,6 +33,7 @@ usage:
   shrunk query <db> --series NAME [--from MS] [--to MS] [--agg A] [--gt|--ge|--lt|--le|--eq|--ne X] [--every MS] [--limit N] [--csv] [--explain]
   shrunk select <db> 'SELECT * FROM series [WHERE ...] [ORDER BY timestamp DESC] [LIMIT N]' [--params N[,N...]] [--csv] [--explain]
   shrunk select <db> 'SELECT AVG(value) FROM series [WHERE ...] GROUP BY time_bucket(MS) [LIMIT N]' [--params N[,N...]] [--csv] [--explain]
+  shrunk select <db> 'EXPLAIN SELECT ...' [--params N[,N...]]
   shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
   shrunk retain <db> --since MS | --now MS --window MS
   shrunk rollup <db> --series NAME --target NAME --every MS --agg A [--from MS] [--to MS]
@@ -342,7 +343,15 @@ fn cmd_select(a: Args) -> Result<(), String> {
             .ok_or("missing SELECT statement")?;
     a.check(2, &["--params"], &["--csv", "--explain"])?;
     let params = select_params(a.opt("--params"))?;
-    let statement = es(SelectStatement::parse(sql, &params))?;
+    let statement = match es(SelectCommand::parse(sql, &params))? {
+        SelectCommand::Select(statement) => statement,
+        SelectCommand::Explain(statement) => {
+            if a.has("--csv") || a.has("--explain") {
+                return Err("EXPLAIN SELECT does not accept --csv or --explain".into());
+            }
+            return emit(statement.plan()).map(|_| ());
+        }
+    };
     let db = es(Db::open(&path))?;
     let result = es(statement.execute(&db))?;
     let csv = a.has("--csv");
