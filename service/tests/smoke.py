@@ -314,6 +314,26 @@ def exercise_select(server):
     assert server.request(path, {"sql": "SELECT avg(value) FROM raw LIMIT 0"})["rows"] == []
     server.request(path, {"sql": "SELECT * FROM absent LIMIT 1"}, status=404)
 
+    before = server.request("/v1/status")["completed_operations"]
+    explain = {"sql": "EXPLAIN SELECT * FROM absent WHERE timestamp > ? ORDER BY timestamp DESC",
+               "params": [9007199254740993]}
+    server.request(path, explain, auth=False, status=401)
+    plan = server.request(path, explain)
+    assert set(plan) == {"plan"}
+    assert 'series: "absent"' in plan["plan"]
+    assert "scan order: timestamp DESC" in plan["plan"]
+    assert "timestamp hull (inclusive ms): [9007199254740994, 9223372036854775807]" in plan["plan"]
+    grouped = server.request(path, {"sql": "EXPLAIN SELECT avg(value) FROM raw GROUP BY time_bucket(?) LIMIT ?",
+                                    "params": [500, 2]})["plan"]
+    assert "block contained in one bucket, stored sum available" in grouped
+    for invalid in ({"sql": "EXPLAIN ANALYZE SELECT * FROM raw LIMIT 1"},
+                    {"sql": "EXPLAIN SELECT * FROM raw; DELETE FROM raw"},
+                    {"sql": "EXPLAIN SELECT * FROM raw WHERE timestamp < ?", "params": [1.0]},
+                    {"sql": "EXPLAIN SELECT * FROM \"" + "x" * 1025 + "\""}):
+        server.request(path, invalid, status=400)
+    assert server.request("/v1/status")["completed_operations"] == before
+    assert server.request(path, {"sql": "SELECT count(*) FROM raw"})["rows"] == scalar["rows"]
+
     extremes = [{"ts": -(2**63), "value": -0.0}, {"ts": 2**63 - 1, "value": 4}]
     server.request("/v1/write", {"series": "extreme", "points": extremes})
     result = server.request(path, {

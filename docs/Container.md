@@ -97,7 +97,7 @@ curl --fail-with-body http://127.0.0.1:8080/v1/series \
 | `GET /healthz` | None; no authentication | `{"status":"ok"}` after the database opens |
 | `POST /v1/write` | `series`, `points: [{ts,value}]` | `{"written":N}`; one atomic durable batch |
 | `POST /v1/query` | `series`; optional `from`, `to`, `limit`, `filter` | `points`, `truncated`, compression `stats` |
-| `POST /v1/select` | `sql`, optional numeric `params` array | `columns`, `rows`, compression `stats` |
+| `POST /v1/select` | `sql`, optional numeric `params` array | `columns`, `rows`, compression `stats` for SELECT or `plan` for EXPLAIN SELECT |
 | `POST /v1/aggregate` | `series`, `agg`; optional `from`, `to`, `filter` | `value` (or `null`), compression `stats` |
 | `POST /v1/delete` | `series`; at least one of `from`, `to` | `points_deleted`, `blocks_dropped`, `blocks_rewritten` |
 | `POST /v1/delete-series` | `series` | `series_deleted: true`, `points_deleted` |
@@ -193,7 +193,7 @@ library's NaN semantics. See
 
 ### Read-only SELECT
 
-`POST /v1/select` executes one read-only statement. It supports point projections
+`POST /v1/select` accepts SELECT and EXPLAIN SELECT. SELECT supports point projections
 or an aggregate over one series, point ordering by timestamp, and fixed-width
 time buckets for aggregates. In `WHERE`, `AND` binds more tightly than `OR`.
 Use parentheses to change the grouping, up to 32 levels deep. Each point or bucket
@@ -224,6 +224,12 @@ Timestamps and counts are JSON integers. A finite real cell is a JSON number,
 including `-0.0`. SQL `NULL` is JSON `null`. A non-finite cell from imported
 data or aggregate arithmetic is the string `"NaN"`, `"inf"`, or `"-inf"`.
 `stats` has the same block, point, and byte counters as `/v1/query`.
+
+Send `EXPLAIN SELECT ...` in `sql` to receive a JSON object with a `plan` string.
+It uses the same SQL and parameter validation and returns before entering the
+database queue, even for a series that does not exist. The 100,000-row transport
+limit applies to executing SELECT. See [EXPLAIN SELECT](Info.md#explain-select)
+for the plan fields.
 
 ## Deletion, retention, and rollups
 

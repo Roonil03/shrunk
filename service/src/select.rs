@@ -5,7 +5,9 @@ use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
-use shrunk::{Agg, SelectParam, SelectResult, SelectRows, SelectStatement, SelectValue};
+use shrunk::{
+    Agg, SelectCommand, SelectParam, SelectResult, SelectRows, SelectStatement, SelectValue,
+};
 
 use crate::{check_ref, stats_json, ApiError, AppState, Body, MAX_QUERY};
 
@@ -108,10 +110,12 @@ fn parse_param(raw: &RawValue) -> Result<SelectParam, &'static str> {
 }
 
 impl SelectReq {
-    pub(super) fn statement(self) -> Result<SelectStatement, ApiError> {
-        let stmt = SelectStatement::parse(&self.sql, &self.params.0)?;
-        check_ref(stmt.series())?;
-        Ok(stmt)
+    fn command(self) -> Result<SelectCommand, ApiError> {
+        let command = SelectCommand::parse(&self.sql, &self.params.0)?;
+        match &command {
+            SelectCommand::Select(stmt) | SelectCommand::Explain(stmt) => check_ref(stmt.series())?,
+        }
+        Ok(command)
     }
 }
 
@@ -119,7 +123,10 @@ pub(super) async fn select(
     State(st): State<AppState>,
     Body(req): Body<SelectReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let stmt = req.statement()?;
+    let stmt = match req.command()? {
+        SelectCommand::Select(stmt) => stmt,
+        SelectCommand::Explain(stmt) => return Ok(Json(json!({"plan": stmt.plan().to_string()}))),
+    };
     if !stmt.is_scalar() && stmt.limit().is_none_or(|limit| limit > MAX_QUERY) {
         return Err(ApiError::bad(format!(
             "point and bucket SELECT require LIMIT between 0 and {MAX_QUERY}"
