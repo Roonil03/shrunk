@@ -6,17 +6,19 @@ an IEEE-754 double value. Rows arrive in timestamp order by default.
 
 ## Try it
 
-Run this example with a build that includes SELECT. It creates a sample
-database in a temporary directory.
+With `shrunk` on your PATH, run this example in a shell. It creates a sample
+database in a temporary directory and removes it when the example finishes.
 
 ```sh
+(
 set -eu
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 printf 'timestamp,value\n-1,10.5\n0,12.25\n1000,8\n' > "$work/input.csv"
-shrunk ingest "$work/readings.db" --series 'room A' --file "$work/input.csv"
+shrunk ingest "$work/readings.db" --series 'room A' --file "$work/input.csv" >/dev/null
 shrunk select "$work/readings.db" \
   'SELECT value, timestamp FROM "room A" WHERE value >= 10 ORDER BY timestamp DESC LIMIT 2' --csv
+)
 ```
 
 ```csv
@@ -45,7 +47,8 @@ SELECT projection FROM series
 
 projection  = * | timestamp | value | timestamp,value | value,timestamp
             | COUNT(*) | SUM(value) | MIN(value) | MAX(value) | AVG(value)
-comparison  = timestamp operator signed_integer | value operator finite_number
+comparison  = timestamp operator time_literal | value operator finite_number
+time_literal = signed_integer | quoted_utc_timestamp
 operator    = = | != | <> | < | <= | > | >=
 ```
 
@@ -55,17 +58,27 @@ underscore and continues with letters, digits, underscores or dots. A dot in
 `cpu.load` is part of the name. Use double quotes for other names and double
 an embedded quote, as in `"room ""A"""`.
 
-Timestamps are signed integer milliseconds, including negative times. Values
-accept decimal and exponent notation. Use `>=` and `<=` together for a closed
+Timestamp comparisons accept signed 64-bit Unix milliseconds or single-quoted
+UTC timestamps. For example, `'1969-12-31T23:59:59.999Z'` equals `-1`, and
+`'1970-01-01T00:00:00Z'` equals `0`. Use `YYYY-MM-DDTHH:MM:SS[.mmm]Z` with
+uppercase `T` and `Z`, years 0001 through 9999 and exactly three digits if
+a fraction is present. Offsets and leap seconds are rejected. Results always
+use integer milliseconds.
+
+Values accept decimal and exponent notation. Use `>=` and `<=` together for a closed
 interval. Value comparisons use IEEE rules: stored NaNs match only `!=` and
 `<>` against a finite literal. Positive and negative zero compare equal.
-The parser rejects date strings, NULL, NaN and infinity as predicate literals.
+The parser rejects date-only strings, NULL, NaN and infinity as predicate literals.
 
 `*` expands to `timestamp,value`. Ordering is available for point projections
 and uses the timestamp even when only values are returned. The limit applies
-after filtering and ordering. An aggregate yields one row; a positive
-aggregate limit retains that row, while zero suppresses it. A missing series
-raises an error; an existing series with no matching points has an empty input.
+after filtering and ordering. To [page through points](Info.md#paginating-point-rows),
+use a positive limit and resume strictly after the last timestamp (`>` for
+ascending order, `<` for descending order).
+
+An aggregate yields one row. A positive limit retains that row, while zero
+suppresses it. A missing series
+raises an error. An existing series with no matching points has an empty input.
 
 | Aggregate | Empty input | Input containing only NaNs |
 | --- | --- | --- |
