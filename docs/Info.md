@@ -85,7 +85,8 @@ aggregate states.
 
 `select` reads one series. Pass the whole statement as one argument, as in the
 CLI example above. It can project timestamp and value columns or return a
-single aggregate. Use `AND` and `OR` in `WHERE` to combine comparisons.
+single aggregate, optionally grouped by time. Use `AND` and `OR` in
+`WHERE` to combine comparisons.
 `AND` binds more tightly than `OR`. Use parentheses to group expressions and
 `ORDER BY timestamp DESC LIMIT n` to find the latest matching points.
 
@@ -106,6 +107,24 @@ columns by default. `--csv` adds a header and uses commas, and `--explain`
 writes query statistics to stderr. See the
 [SELECT query microbenchmark](Testing.md#select-query-microbenchmark) for
 block skipping and metadata aggregates.
+
+#### Grouped aggregates
+
+```sh
+shrunk select /tmp/cpu.db "SELECT AVG(value) FROM cpu
+  WHERE timestamp >= '2023-11-14T22:13:20Z' AND (value > 60 OR value < 30)
+  GROUP BY time_bucket(60000) LIMIT 5" --csv
+```
+
+`GROUP BY time_bucket(width_ms)` follows the optional `WHERE` clause and
+requires a single aggregate. Use a positive integer width in milliseconds.
+Rows contain the bucket start timestamp followed by the aggregate value, in
+ascending timestamp order. Buckets are aligned to timestamp zero, including for
+negative timestamps. A bucket start below `i64::MIN` is reported as `i64::MIN`.
+Only matching points contribute, including in partial buckets. Empty buckets
+are omitted and `LIMIT` counts emitted buckets. For buckets containing only
+NaNs, average, min, and max return `null`, sum returns zero, and count includes
+every matching point. Arithmetic NaN is printed as `NaN`.
 
 #### Paginating point rows
 
