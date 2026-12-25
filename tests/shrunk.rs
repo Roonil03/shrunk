@@ -1206,6 +1206,7 @@ fn select_buckets_reject_invalid_grouping() {
         "SELECT AVG(value) FROM s LIMIT 1 GROUP BY time_bucket(10)",
         "SELECT AVG(value) FROM s GROUP BY time_bucket(10) WHERE value > 0",
         "SELECT AVG(value) FROM s GROUP BY time_bucket(10) ORDER BY timestamp",
+        "SELECT AVG(value) FROM s GROUP BY time_bucket(10) ORDER BY timestamp DESC",
     ] {
         assert!(
             matches!(db.select(sql), Err(Error::InvalidInput(_))),
