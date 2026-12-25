@@ -237,7 +237,7 @@ export function Faq({ items, defaultId }: { items: Array<{ id: string; q: string
 }
 
 /* Rare UI: ScrollProgress */
-export function ScrollProgress({ sections, activeId }: { sections: Array<{ id: string; label: string }>; activeId: string }) {
+export function ScrollProgress({ sections, activeId, onNavigate }: { sections: Array<{ id: string; label: string }>; activeId: string; onNavigate?: (index: number) => void }) {
   const [open, setOpen] = useState(false);
   const [visible, setVisible] = useState(false);
   const reduced = useReducedMotion() ?? false;
@@ -266,7 +266,7 @@ export function ScrollProgress({ sections, activeId }: { sections: Array<{ id: s
           <ul className="flex flex-col p-1.5">
             {sections.map((s) => (
               <li key={s.id}>
-                <button type="button" onClick={() => { setOpen(false); document.getElementById(s.id)?.scrollIntoView({ behavior: reduced ? "auto" : "smooth" }); }}
+                <button type="button" onClick={() => { setOpen(false); onNavigate?.(sections.indexOf(s)); document.getElementById(s.id)?.scrollIntoView({ behavior: reduced ? "auto" : "smooth" }); }}
                   className={`flex w-full cursor-pointer items-center gap-3 rounded-xl px-3.5 py-2 text-left text-[13px] font-medium ${s.id === activeId ? "bg-white/[0.08] text-white" : "text-[#8E9BA9] hover:text-white"}`}>
                   <span className={`size-1.5 rounded-full ${s.id === activeId ? "bg-[#3EE6B5]" : "bg-white/25"}`} />{s.label}
                 </button>

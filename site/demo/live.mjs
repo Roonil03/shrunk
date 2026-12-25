@@ -1,8 +1,13 @@
+import { readJsonWithin } from './http.mjs';
+
 const feed = 'https://services.swpc.noaa.gov/json/goes/primary/xrays-';
 const minute = 60_000;
 const observationStaleMs = 10 * minute;
 const snapshotFallbackMs = 10 * minute;
 const blockSize = 1024;
+// The 3-day overlap window is the largest legitimate feed response; this keeps
+// an anomalous upstream from parsing an unbounded body.
+export const maxFeedBytes = 8 * 1024 * 1024;
 
 function isStale(latestTs, now) {
   return latestTs == null || now - latestTs > observationStaleMs;
@@ -58,7 +63,7 @@ export async function fetchReadings(cursor, now, fetchImpl = fetch) {
     signal: AbortSignal.timeout(9000),
   });
   if (!response.ok) throw new Error('NOAA observations unavailable');
-  const rows = await response.json();
+  const rows = await readJsonWithin(response, maxFeedBytes, 'NOAA observations too large');
   if (!Array.isArray(rows)) throw new Error('Unexpected NOAA data');
 
   const samples = new Map();

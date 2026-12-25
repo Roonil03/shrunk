@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { readJsonWithin } from './http.mjs';
 
-export const ARCHIVE_LIMITS = Object.freeze({ maxRawBytes: 100_000_000, maxBatchPoints: 1024, maxChunks: 8192 });
+export const ARCHIVE_LIMITS = Object.freeze({ maxRawBytes: 100_000_000, maxBatchPoints: 1024, maxChunks: 8192, maxResponseBytes: 64_000_000 });
 const DAY = 86_400_000;
 
 // Every blob contains both encodings. Three storage keys share one expiry and
@@ -100,14 +101,14 @@ export function getArchiveConfig(env = process.env) {
   return { url: url.replace(/\/$/, ''), token };
 }
 
-export function createRestCommand({ url, token, fetchImpl = globalThis.fetch }) {
+export function createRestCommand({ url, token, maxResponseBytes = ARCHIVE_LIMITS.maxResponseBytes, fetchImpl = globalThis.fetch }) {
   return async (command) => {
     const response = await fetchImpl(url, {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify(command), signal: AbortSignal.timeout(12_000),
     });
     if (!response.ok) throw new Error(`Archive Redis request failed (${response.status})`);
-    const body = await response.json();
+    const body = await readJsonWithin(response, maxResponseBytes, 'Archive Redis response too large');
     if (body.error) throw new Error(`Archive Redis: ${body.error}`);
     return body.result;
   };

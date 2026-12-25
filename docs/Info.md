@@ -13,6 +13,8 @@ shrunk query <db> --series NAME [--from MS] [--to MS]
               [--gt X|--ge X|--lt X|--le X|--eq X|--ne X]
               [--every MS] [--limit N] [--csv] [--explain]
 
+shrunk select <db> '<SELECT statement>' [--csv] [--explain]
+
 shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
 shrunk retain <db> --since MS
 shrunk retain <db> --now MS --window MS
@@ -40,6 +42,7 @@ shrunk stats /tmp/cpu.db
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --agg avg --explain
 shrunk query /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000600000 --gt 60 --limit 5
 shrunk query /tmp/cpu.db --series cpu --every 60000 --agg avg --csv --explain
+shrunk select /tmp/cpu.db 'SELECT timestamp, value FROM cpu WHERE value > 60 ORDER BY timestamp DESC LIMIT 5' --csv
 shrunk rollup /tmp/cpu.db --series cpu --target cpu.minute --every 60000 --agg avg
 shrunk delete /tmp/cpu.db --series cpu --from 1700000000000 --to 1700000059999
 shrunk retain /tmp/cpu.db --now 1700086400000 --window 86400000
@@ -78,6 +81,51 @@ rebuilding. A rollup cannot be safely averaged again without retaining each
 bucket's source count; the stored points are aggregate values, not weighted
 aggregate states.
 
+### SELECT
+
+`select` reads one series. Pass the whole statement as one argument, as in the
+CLI example above. It can project timestamp and value columns or return a
+single aggregate. Use `WHERE` to combine comparisons with `AND`, and
+`ORDER BY timestamp DESC LIMIT n` to find the latest matching points.
+
+Timestamp comparisons accept signed 64-bit Unix milliseconds or single-quoted
+UTC literals such as `'2023-11-14T22:13:20Z'` and `'2023-11-14T22:13:20.001Z'`.
+Use `YYYY-MM-DDTHH:MM:SS[.mmm]Z` with uppercase `T` and `Z`. Dates follow the
+Gregorian calendar extended to years 0001 through 9999. If present, the
+fraction contains exactly three digits. UTC offsets and leap seconds are
+rejected. Returned timestamps are always integer milliseconds.
+
+The statement may be up to 64 KiB with up to 64 comparisons. `LIMIT 0`
+returns zero rows. Rows use space-separated columns by default. `--csv`
+adds a header and uses commas, and `--explain` writes query statistics to
+stderr. See the [SELECT query microbenchmark](Testing.md#select-query-microbenchmark)
+for the block-skip and metadata fast paths.
+
+#### Paginating point rows
+
+Pair `ORDER BY timestamp` with `LIMIT` and include the timestamp in the
+projection. For the next page, use the last returned timestamp as an exclusive
+bound with `timestamp < last_timestamp` for descending order or
+`timestamp > last_timestamp` for ascending order. Keep the same order and
+filters throughout. Each timestamp is unique within a series, so it is
+sufficient as the cursor.
+
+```sh
+db=$(mktemp -d)/cpu.db
+shrunk seed "$db" --series cpu --points 5 --start 1700000000000 --interval 1000
+shrunk select "$db" "SELECT * FROM cpu WHERE timestamp >= '2023-11-14T22:13:20Z'
+  ORDER BY timestamp DESC LIMIT 2" --csv
+# The first page ends at 1700000003000.
+shrunk select "$db" "SELECT * FROM cpu WHERE timestamp >= '2023-11-14T22:13:20Z'
+  AND timestamp < 1700000003000 ORDER BY timestamp DESC LIMIT 2" --csv
+```
+
+Stop after a page with fewer rows than the limit. To read a fixed view across
+pages, run them against the same unchanged `Db` handle. Separate CLI calls open
+the database anew. On a changing series, deletions can remove points from later
+pages. New appends can appear on later ascending pages, while a descending
+continuation excludes points newer than its cursor.
+
 ## Library
 
 ```rust
@@ -108,6 +156,11 @@ println!("{} hot points", hot.points.len());
 
 let avg = db.aggregate("cpu", 0, i64::MAX, Agg::Avg, None).unwrap();
 println!("avg = {:?}", avg.value);
+
+let latest = db
+    .select("SELECT timestamp FROM cpu WHERE value >= 50 ORDER BY timestamp DESC LIMIT 5")
+    .unwrap();
+println!("latest = {:?}", latest.rows);
 ```
 
 Writes must be strictly increasing per series. A point older than the last one

@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use shrunk::gen::{generate, Pattern};
-use shrunk::{Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, DEFAULT_BLOCK_POINTS};
+use shrunk::{
+    Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, SelectRows, SelectValue,
+    DEFAULT_BLOCK_POINTS,
+};
 
 const MAX_GEN: usize = 16_000_000;
 const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
@@ -28,6 +31,7 @@ usage:
   shrunk seed <db> --series NAME [--pattern NAME] [--points N] [--interval MS] [--start MS] [--block-size N]
   shrunk ingest <db> --series NAME --file PATH
   shrunk query <db> --series NAME [--from MS] [--to MS] [--agg A] [--gt|--ge|--lt|--le|--eq|--ne X] [--every MS] [--limit N] [--csv] [--explain]
+  shrunk select <db> 'SELECT * FROM series [WHERE ...] [ORDER BY timestamp DESC] [LIMIT N]' [--csv] [--explain]
   shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
   shrunk retain <db> --since MS | --now MS --window MS
   shrunk rollup <db> --series NAME --target NAME --every MS --agg A [--from MS] [--to MS]
@@ -155,6 +159,7 @@ fn run() -> Result<(), String> {
         "retain" => cmd_retain(a),
         "rollup" => cmd_rollup(a),
         "query" => cmd_query(a),
+        "select" => cmd_select(a),
         "stats" => {
             a.check(1, &[], &[])?;
             let path = a.db()?;
@@ -326,6 +331,68 @@ fn print_points(res: &shrunk::QueryResult, csv: bool, explain: bool) -> Result<(
         print_stats(&res.stats)?;
     }
     Ok(())
+}
+
+fn cmd_select(a: Args) -> Result<(), String> {
+    let path = a.db()?;
+    let sql =
+        a.0.get(1)
+            .filter(|sql| !sql.starts_with("--"))
+            .ok_or("missing SELECT statement")?;
+    a.check(2, &[], &["--csv", "--explain"])?;
+    let db = es(Db::open(&path))?;
+    let result = es(db.select(sql))?;
+    let csv = a.has("--csv");
+    let sep = if csv { ',' } else { ' ' };
+    if csv
+        && !emit(match &result.rows {
+            SelectRows::Timestamp(_) => "timestamp",
+            SelectRows::Value(_) => "value",
+            SelectRows::TimestampValue(_) => "timestamp,value",
+            SelectRows::ValueTimestamp(_) => "value,timestamp",
+            SelectRows::Aggregate { function, .. } => match function {
+                Agg::Count => "count(*)",
+                Agg::Sum => "sum(value)",
+                Agg::Min => "min(value)",
+                Agg::Max => "max(value)",
+                Agg::Avg => "avg(value)",
+            },
+        })?
+    {
+        return Ok(());
+    }
+    let printed = match result.rows {
+        SelectRows::Timestamp(rows) => emit_rows(rows, emit)?,
+        SelectRows::Value(rows) => emit_rows(rows, emit)?,
+        SelectRows::TimestampValue(rows) => {
+            emit_rows(rows, |p| emit(format_args!("{}{sep}{}", p.ts, p.value)))?
+        }
+        SelectRows::ValueTimestamp(rows) => {
+            emit_rows(rows, |(v, ts)| emit(format_args!("{v}{sep}{ts}")))?
+        }
+        SelectRows::Aggregate { value, .. } => match value {
+            Some(SelectValue::Null) => emit("null")?,
+            Some(SelectValue::Count(v)) => emit(v)?,
+            Some(SelectValue::Number(v)) => emit(v)?,
+            None => true,
+        },
+    };
+    if printed && a.has("--explain") {
+        print_stats(&result.stats)?;
+    }
+    Ok(())
+}
+
+fn emit_rows<T>(
+    rows: impl IntoIterator<Item = T>,
+    mut write: impl FnMut(T) -> Result<bool, String>,
+) -> Result<bool, String> {
+    for row in rows {
+        if !write(row)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn cmd_delete(a: Args) -> Result<(), String> {

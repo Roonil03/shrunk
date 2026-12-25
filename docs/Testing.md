@@ -67,6 +67,22 @@ cargo test codec::tests::randomized_roundtrips_for_every_codec
 cargo test --test integration wal
 ```
 
+## Website demo tests
+
+The hosted demo has its own Node test suite:
+
+```sh
+cd site && npm test
+npm run typecheck
+```
+
+The archive tests use a local `redis-server` (or `REDIS_SERVER_BIN`). The demo's
+upstream readers — the NOAA feed and the archive Redis REST adapter — parse
+responses through a bounded reader in `site/demo/http.mjs` that rejects bodies
+beyond a byte budget before parsing (`maxFeedBytes` for the feed,
+`ARCHIVE_LIMITS.maxResponseBytes` for Redis REST), so an anomalous upstream
+fails through the demo's normal error paths.
+
 Legacy format fixtures live in `tests/fixtures/`:
 
 - `v1.shrunk`: a v1 database used by the migration test.
@@ -88,15 +104,57 @@ Additional checks are defined in the [CI workflows](../.github/workflows/).
 ## Checkpoint cost after a small append
 
 ```sh
-cargo test --release --locked --test lifecycle checkpoint_after_small_append -- --ignored --nocapture
+cargo test --release --locked --test shrunk checkpoint_after_small_append -- --ignored --nocapture --test-threads=1
 ```
 
-The benchmark adds 128 CPU readings to progressively larger, already-checkpointed
-snapshots. It times only the next checkpoint, including sync. Each row reports
-the existing and appended point counts, the full replacement snapshot's logical
-byte length, and elapsed microseconds. Physical disk traffic depends on the
-filesystem. On Unix, set `TMPDIR` to a directory on the disk being measured.
-Repeat runs on the same filesystem when comparing timings.
+The workload extends the earlier fixed-append benchmark to measure recovery and
+reads. For each size it builds one deterministic CPU series using 1,024-point
+blocks and 1 ms spacing. Five trials start from fresh copies of that snapshot.
+Each appends the same 128 readings for that size. The benchmark checks the
+recovered and reopened point counts, the appended values, a historical block,
+and that checkpoint drains the WAL. [Original workload in PR #33](https://github.com/shrunk-db/shrunk/pull/33)
+
+Each CSV row gives file lengths and microsecond timings for a single trial.
+Checkpoint includes snapshot creation, all syncs, replacement validation and
+WAL truncation. Recovery is read-only open with the appended batch in the WAL.
+Reopen is read-only open after the checkpoint with an empty WAL. Query timings
+come from that reopened handle and cover one aligned historical block of
+1,024 readings and the 128 recent readings. Copying the seed and appending are
+outside the timed intervals.
+
+The logical bytes written during the v3 checkpoint are the new snapshot
+length. When Linux exposes `/proc/self/io`, the benchmark also reports the
+process's checkpoint-only changes in `wchar` and `write_bytes`. The former
+counts bytes written through system calls and the latter counts bytes
+attributed to the process by Linux at the storage layer. The latter can
+exclude filesystem journal traffic and tells nothing about storage firmware
+writes. Both columns are empty if the counters are unavailable. Set `TMPDIR`
+to a private directory on the filesystem to measure. The benchmark uses a warm
+page cache and a single series with an aligned existing tail. Results depend
+on compression, filesystem, storage and machine load.
+
+Measured against storage code at `ef7582f` with rustc 1.99.1 in release mode,
+Linux x86-64 on an Intel Core i5-8265U pinned to CPU 2, and `TMPDIR` on ext4
+with 4 KiB blocks. Times are medians of five trials. Each row had a 2,084-byte
+WAL. Application writes matched the full replacement snapshot length in every
+trial.
+
+| Existing points | App writes (B) | Linux writes (B) | App writes / WAL | Checkpoint (ms) | WAL recovery (ms) | Clean reopen (ms) | Historical query (µs) | Recent query (µs) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 110,500 | 110,592 | 53.0× | 1,715.33 | 0.79 | 0.78 | 37 | 7 |
+| 131,072 | 877,843 | 880,640 | 421.2× | 1,924.34 | 5.19 | 6.67 | 53 | 9 |
+| 524,288 | 3,509,243 | 3,510,272 | 1,683.9× | 1,913.72 | 18.25 | 18.86 | 37 | 6 |
+| 2,097,152 | 14,033,330 | 14,036,992 | 6,733.8× | 2,725.62 | 71.91 | 72.00 | 38 | 6 |
+
+At 2,097,152 existing points, the replacement grew by 900 bytes and the
+checkpoint wrote 14,033,330 bytes. Checkpoint latency varied on the shared
+machine. Individual samples in the five-trial run ranged from 1.44 to 6.46
+seconds. An earlier run of the same workload had per-size medians of about
+0.33 to 0.59 seconds. Compare timings on the same filesystem under similar
+load.
+
+See the [incremental checkpoint design](research/incremental-checkpoints.md)
+for publication, recovery and compatibility trade-offs.
 
 ## Formal checks
 
@@ -142,6 +200,28 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 typos
 actionlint
 ```
+
+## SELECT query microbenchmark
+
+```sh
+cargo test --locked --release --test shrunk select_query_benchmark -- --ignored --nocapture
+```
+
+The benchmark writes 131,072 generated CPU points into an in-memory database
+using the default 1,024-point blocks. It reports the median per-call time from
+seven batches for a filtered forward limit, a whole-series average, a
+latest-ten query, and a ten-row continuation at the midpoint with integer and
+UTC cursor literals. The comparisons for the original three queries use the
+existing Rust query and aggregate methods, including a full scan followed by
+reversing and taking ten points for the latest rows. Database setup is outside
+the timed measurements.
+
+The benchmark checks that the descending SELECT decodes one block and skips
+127 by its limit, while the full average uses metadata from all 128 blocks.
+Both continuation queries return the same rows, skip 64 blocks by time, decode
+one, and skip 63 by the limit. Two release runs on Linux x86-64 (Core i5-8265U,
+Rust 1.99.1) reported 14.2–14.3 µs per integer cursor query and 14.0–14.2 µs per
+UTC cursor query.
 
 ## Reproducible compression benchmarks
 

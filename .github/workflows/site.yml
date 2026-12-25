@@ -29,7 +29,7 @@ jobs:
           cache-dependency-path: site/package-lock.json
       - name: Cache Redis packages
         id: redis-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /tmp/redis-debs
           key: redis-debs-${{ runner.os }}
@@ -48,7 +48,7 @@ jobs:
           fi
       - name: Cache compiled Rust codec oracle
         id: oracle-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .cache/codec-oracle
           key: codec-oracle-${{ runner.os }}-${{ hashFiles('src/**', 'site/demo/codec-oracle.rs') }}

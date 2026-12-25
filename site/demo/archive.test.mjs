@@ -96,11 +96,28 @@ test('configuration, REST adapter, and disabled persistence', async () => {
   let observed;
   const command = createRestCommand({ url: 'https://example.invalid', token: 'secret', fetchImpl: async (url, options) => {
     observed = { url, options };
-    return { ok: true, json: async () => ({ result: 7 }) };
+    return Response.json({ result: 7 });
   } });
   assert.equal(await command(['GET', 'key']), 7);
   assert.equal(observed.options.headers.authorization, 'Bearer secret');
   assert.deepEqual(JSON.parse(observed.options.body), ['GET', 'key']);
+});
+
+test('REST adapter rejects responses beyond the byte budget before parsing', async () => {
+  // Streaming body exceeds the budget.
+  const overBody = createRestCommand({ url: 'https://example.invalid', token: 'secret', maxResponseBytes: 16,
+    fetchImpl: async () => Response.json({ result: 'a'.repeat(32) }) });
+  await assert.rejects(overBody(['GET', 'key']), /Archive Redis response too large/);
+  // A Content-Length beyond the budget rejects without touching the body.
+  let headerReads = 0;
+  const overHeader = createRestCommand({ url: 'https://example.invalid', token: 'secret', maxResponseBytes: 16,
+    fetchImpl: async () => ({ ok: true, headers: { get: name => { headerReads++; return name === 'content-length' ? '17' : null; } } }) });
+  await assert.rejects(overHeader(['GET', 'key']), /Archive Redis response too large/);
+  assert.equal(headerReads, 1);
+  // A budget-sized response still parses.
+  const within = createRestCommand({ url: 'https://example.invalid', token: 'secret', maxResponseBytes: 1024,
+    fetchImpl: async () => Response.json({ result: 7 }) });
+  assert.equal(await within(['GET', 'key']), 7);
 });
 
 test('archive scripts against a real isolated Redis', async (t) => {

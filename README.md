@@ -119,10 +119,14 @@ the label on the box.
 - [SELECT query language](docs/Select.md) covers projections, filters, ordering and aggregates.
 - [Testing and benchmarks](docs/Testing.md): test commands, coverage, and
   reproducible compression benchmarks.
+- [Incremental checkpoint design](docs/research/incremental-checkpoints.md)
+  covers write amplification, recovery, and format trade-offs.
 - [Decimal frame-of-reference experiment](docs/research/decimal-for.md) measures
   an ALP-inspired codec on synthetic and Beijing PM2.5 data.
 - [Compression notes](docs/COMPRESSION.md): measured codec results, research
   verdicts, and trade-offs.
+- [Predictor sampling experiment](docs/research/predictor-sampling.md) measures
+  admission policies against exhaustive selection.
 - [Pre-hardening baseline](docs/BASELINE.md): the numbers this work started
   from.
 - [Decimal erasure experiment](docs/research/erasure-xor.md) measures
