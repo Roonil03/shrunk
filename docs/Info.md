@@ -133,7 +133,9 @@ Use `?` for a timestamp or value comparison operand, a bucket width, or a
 bucket widths use signed 64-bit integers, and bucket widths must be positive.
 Limits use nonnegative signed 64-bit integers that fit the platform's `usize`.
 Value comparisons accept integers and finite floating-point numbers and compare
-as `f64`. A `?` in a double-quoted series name is part of the identifier.
+as `f64`. For example, the integer `9007199254740993` rounds to
+`9007199254740992` in a value comparison but stays exact in a timestamp
+comparison. A `?` in a double-quoted series name is part of the identifier.
 
 ```sh
 shrunk select /tmp/cpu.db \
@@ -215,6 +217,8 @@ println!("latest = {:?}", latest.rows);
 `Db::select_with_params` executes a statement and its positional values in one
 call. `SelectStatement::parse` binds the values before execution, so callers can
 inspect the series, limit, and result shape or execute the same statement again.
+Each execution uses the same parameter values. To advance a pagination cursor,
+parse a new statement with the updated timestamp.
 
 ```rust
 use shrunk::{SelectParam, SelectStatement};

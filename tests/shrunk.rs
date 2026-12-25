@@ -1350,6 +1350,22 @@ fn select_buckets_cli_formats_timestamps_and_typed_values() {
 }
 
 #[test]
+fn select_integer_parameters_preserve_timestamps_and_round_values() {
+    let mut db = Db::new();
+    let exact = 9_007_199_254_740_993;
+    db.write("s", exact - 1, 9_007_199_254_740_992.0).unwrap();
+    db.write("s", exact, 9_007_199_254_740_992.0).unwrap();
+    let param = SelectParam::Integer(exact);
+    let result = db
+        .select_with_params(
+            "SELECT timestamp FROM s WHERE timestamp = ? AND value = ?",
+            &[param, param],
+        )
+        .unwrap();
+    assert!(matches!(result.rows, SelectRows::Timestamp(rows) if rows == [exact]));
+}
+
+#[test]
 fn select_binds_numeric_parameters_in_order() {
     use SelectParam::{Integer, Real};
 

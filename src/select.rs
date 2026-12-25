@@ -145,6 +145,8 @@ impl SelectStatement {
     /// and `LIMIT` require [`SelectParam::Integer`] when bound. Bucket widths
     /// must be positive. Limits must be nonnegative and fit in `usize`.
     /// Value comparisons accept either parameter type and compare as `f64`.
+    /// Integers outside the range −2^53 through 2^53 may round during conversion.
+    /// Each statement keeps its bound values. Parse again to change a parameter.
     ///
     /// # Errors
     ///
