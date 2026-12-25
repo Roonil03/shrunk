@@ -42,16 +42,19 @@ as CSV. Without `--csv`, rows use spaces between columns and omit the header.
 ```text
 SELECT projection FROM series
   [WHERE expression]
-  [ORDER BY timestamp [ASC | DESC]]
-  [LIMIT nonnegative_integer] [;]
+  [GROUP BY time_bucket(width) | ORDER BY timestamp [ASC | DESC]]
+  [LIMIT row_limit] [;]
 
 projection  = * | timestamp | value | timestamp,value | value,timestamp
             | COUNT(*) | SUM(value) | MIN(value) | MAX(value) | AVG(value)
 expression  = term [OR term ...]
 term        = atom [AND atom ...]
 atom        = comparison | (expression)
-comparison  = timestamp operator time_literal | value operator finite_number
-time_literal = signed_integer | quoted_utc_timestamp
+comparison  = timestamp operator time_literal | value operator number
+time_literal = signed_integer | quoted_utc_timestamp | ?
+number      = finite_number | ?
+width       = positive_integer | ?
+row_limit   = nonnegative_integer | ?
 operator    = = | != | <> | < | <= | > | >=
 ```
 
@@ -89,9 +92,9 @@ use a positive limit and resume strictly after the last timestamp (`>` for
 ascending order, `<` for descending order). Group any `OR` alternatives in
 parentheses before adding the cursor condition with `AND`.
 
-An aggregate yields one row. A positive limit retains that row, while zero
-suppresses it. A missing series
-raises an error. An existing series with no matching points has an empty input.
+An ungrouped aggregate yields one row unless `LIMIT 0` suppresses it.
+A missing series raises an error. An existing series with no matching
+points has an empty input.
 
 | Aggregate | Empty input | Input containing only NaNs |
 | --- | --- | --- |
@@ -102,6 +105,36 @@ raises an error. An existing series with no matching points has an empty input.
 For mixed data the four numeric aggregates ignore NaNs. Infinities still
 participate in floating-point arithmetic. The CLI prints a NULL cell as
 `null`. A row projection with no matches returns zero rows.
+
+## Time buckets and parameters
+
+Use `GROUP BY time_bucket(width)` with one aggregate. The width is a positive
+integer in milliseconds. Buckets start at multiples of the width relative to
+Unix time zero. For example, timestamp `-1` falls in the 1000 ms bucket
+starting at `-1000`. Starts below the smallest signed 64-bit timestamp clamp
+to that minimum. Each nonempty bucket produces one row in ascending order.
+`LIMIT` counts buckets after filtering.
+
+To average the sample readings from time zero onward, run this command
+inside the sample shell block after ingestion.
+
+```sh
+shrunk select "$work/readings.db" \
+  'SELECT AVG(value) FROM "room A" WHERE timestamp >= ? GROUP BY time_bucket(?) LIMIT ?' \
+  --params 0,1000,2 --csv
+```
+
+```csv
+timestamp,avg(value)
+0,12.25
+1000,8
+```
+
+Supply up to 66 numeric parameters in placeholder order. Use integers for
+timestamps, widths and limits. Value comparisons accept finite floating-point
+numbers or integers converted to `f64`. In Rust, use `Db::select_with_params`
+or reuse a `SelectStatement` with the same bound values. See
+[Positional parameters](Info.md#positional-parameters) for details.
 
 ## Rust and HTTP
 
@@ -122,16 +155,14 @@ decoded and metadata-only blocks. SELECT uses the existing query engine's
 time bounds, value metadata and whole-block aggregate paths where applicable.
 
 The HTTP service accepts structured JSON at `POST /v1/query` and
-`POST /v1/aggregate`. Use the CLI or Rust for SQL text. Bucketed queries,
-rollups and writes continue to use the existing interfaces.
+`POST /v1/aggregate`. Use the CLI or Rust for SQL text. Rollups and writes continue to use the existing interfaces.
 See [HTTP endpoints](Container.md) and the [CLI and library reference](Info.md).
 
 One statement and one series are supported. A statement may contain up to
 64 KiB of UTF-8 text. The WHERE clause allows up to 64 comparisons and
 32 levels of nested parentheses. Exceeding any bound returns a limit error.
 Unsupported syntax, including joins, aliases, arithmetic expressions,
-GROUP BY, ORDER BY value and multiple
-statements, produces an error. SQLite database files and SQL writes are
+arbitrary grouping, ORDER BY value and multiple statements, produces an error. SQLite database files and SQL writes are
 outside the scope of this query interface.
 
 [GitHub Wiki query guide](https://github.com/shrunk-db/shrunk/wiki/Query-language)
