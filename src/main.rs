@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use shrunk::gen::{generate, Pattern};
 use shrunk::{
-    Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, SelectRows, DEFAULT_BLOCK_POINTS,
+    Agg, Block, Codec, Db, Point, Predicate, Query, QueryStats, SelectParam, SelectRows,
+    SelectStatement, DEFAULT_BLOCK_POINTS,
 };
 
 const MAX_GEN: usize = 16_000_000;
@@ -30,8 +31,8 @@ usage:
   shrunk seed <db> --series NAME [--pattern NAME] [--points N] [--interval MS] [--start MS] [--block-size N]
   shrunk ingest <db> --series NAME --file PATH
   shrunk query <db> --series NAME [--from MS] [--to MS] [--agg A] [--gt|--ge|--lt|--le|--eq|--ne X] [--every MS] [--limit N] [--csv] [--explain]
-  shrunk select <db> 'SELECT * FROM series [WHERE ...] [ORDER BY timestamp DESC] [LIMIT N]' [--csv] [--explain]
-  shrunk select <db> 'SELECT AVG(value) FROM series [WHERE ...] GROUP BY time_bucket(MS) [LIMIT N]' [--csv] [--explain]
+  shrunk select <db> 'SELECT * FROM series [WHERE ...] [ORDER BY timestamp DESC] [LIMIT N]' [--params N[,N...]] [--csv] [--explain]
+  shrunk select <db> 'SELECT AVG(value) FROM series [WHERE ...] GROUP BY time_bucket(MS) [LIMIT N]' [--params N[,N...]] [--csv] [--explain]
   shrunk delete <db> --series NAME [--from MS] [--to MS] [--drop-series]
   shrunk retain <db> --since MS | --now MS --window MS
   shrunk rollup <db> --series NAME --target NAME --every MS --agg A [--from MS] [--to MS]
@@ -339,9 +340,11 @@ fn cmd_select(a: Args) -> Result<(), String> {
         a.0.get(1)
             .filter(|sql| !sql.starts_with("--"))
             .ok_or("missing SELECT statement")?;
-    a.check(2, &[], &["--csv", "--explain"])?;
+    a.check(2, &["--params"], &["--csv", "--explain"])?;
+    let params = select_params(a.opt("--params"))?;
+    let statement = es(SelectStatement::parse(sql, &params))?;
     let db = es(Db::open(&path))?;
-    let result = es(db.select(sql))?;
+    let result = es(statement.execute(&db))?;
     let csv = a.has("--csv");
     let sep = if csv { ',' } else { ' ' };
     if csv {
@@ -378,6 +381,33 @@ fn cmd_select(a: Args) -> Result<(), String> {
         print_stats(&result.stats)?;
     }
     Ok(())
+}
+
+fn select_params(list: Option<&str>) -> Result<Vec<SelectParam>, String> {
+    let Some(list) = list else {
+        return Ok(Vec::new());
+    };
+    list.split(',')
+        .enumerate()
+        .map(|(index, token)| {
+            if index == SelectStatement::MAX_PARAMS {
+                return Err(format!(
+                    "--params accepts at most {} values",
+                    SelectStatement::MAX_PARAMS
+                ));
+            }
+            let value = if token.contains(['.', 'e', 'E']) {
+                token
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(SelectParam::Real)
+            } else {
+                token.parse::<i64>().ok().map(SelectParam::Integer)
+            };
+            value.ok_or_else(|| format!("invalid numeric --params value {}", index + 1))
+        })
+        .collect()
 }
 
 fn select_aggregate_name(function: Agg) -> &'static str {
