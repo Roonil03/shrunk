@@ -178,6 +178,8 @@ impl Select {
                 }
             }
             WhereExpr::Or(_) => {
+                // A timestamp excluded by one branch can still match another.
+                // Keep those exclusions in the residual, outside the global list.
                 self.intersect_time(expr.time_bounds());
                 self.residual.push(expr);
             }

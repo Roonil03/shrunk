@@ -1,5 +1,46 @@
 # Testing and benchmarks
 
+## Bounded fuzz targets
+
+The standalone `fuzz/` crate uses production entry points and has its own
+lockfile. Stable CI replays deterministic edge cases with
+`cargo test --manifest-path fuzz/Cargo.toml --lib --locked`. To run the
+coverage-guided targets locally, install a Rust nightly, cargo-fuzz and a C++
+compiler supported by libFuzzer. Run these commands from the repository root:
+
+```sh
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+python3 fuzz/seed.py
+for target in codec_decode codec_roundtrip snapshot wal_recovery; do
+  cargo +nightly fuzz run --features engine "$target" -- \
+    -runs=100 -max_len=4096 -timeout=10 -rss_limit_mb=1024 || exit 1
+done
+```
+
+For a longer campaign, replace `-runs=100` with `-max_total_time=1800`
+(30 minutes per target). The timeout is per input. Use a local temporary
+filesystem with adequate space for the corpus and test WALs.
+
+| Target | Input and invariant |
+| --- | --- |
+| `codec_decode` | Codec selector, one-byte point count, then payload. Every successful decode must return the requested number of points. |
+| `codec_roundtrip` | Up to 32 timestamp/value-bit pairs. Sort and deduplicate by timestamp, then verify exact bits for every applicable codec. |
+| `snapshot` | Up to 4 KiB passed to the production reader. Seed with the repository's GPL-3.0-or-later v1 and v2 fixtures. The smoke suite also writes and opens a v3 file. Validation uses the existing per-block decode limit and never collects every decoded series into a single result. |
+| `wal_recovery` | Two little-endian cut-position bytes, a batch-size selector, and up to 32 points. Generate a real WAL, truncate at the selected byte, and compare read-only replay and writer repair to independently recorded batch ends. Reopening after repair must yield exactly the same points. |
+
+Inputs never supply file paths. Each storage case uses a fresh temporary
+directory, removed at the end of the case. The WAL target models interrupted
+appends with durable prefixes. It does not model power-loss ordering inside
+the filesystem.
+
+libFuzzer reports the failing target and saves the input under
+`fuzz/artifacts/<target>/`. Replay it using
+`cargo +nightly fuzz run --features engine <target> <artifact>`.
+Reduce failures with `cargo +nightly fuzz tmin --features engine <target> <artifact>`
+and add a small deterministic test asserting the expected codec or recovery
+behavior. Follow SECURITY.md for security-sensitive reports.
+
 ## Test suite
 
 ```sh
@@ -104,15 +145,57 @@ Additional checks are defined in the [CI workflows](../.github/workflows/).
 ## Checkpoint cost after a small append
 
 ```sh
-cargo test --release --locked --test lifecycle checkpoint_after_small_append -- --ignored --nocapture
+cargo test --release --locked --test shrunk checkpoint_after_small_append -- --ignored --nocapture --test-threads=1
 ```
 
-The benchmark adds 128 CPU readings to progressively larger, already-checkpointed
-snapshots. It times only the next checkpoint, including sync. Each row reports
-the existing and appended point counts, the full replacement snapshot's logical
-byte length, and elapsed microseconds. Physical disk traffic depends on the
-filesystem. On Unix, set `TMPDIR` to a directory on the disk being measured.
-Repeat runs on the same filesystem when comparing timings.
+The workload extends the earlier fixed-append benchmark to measure recovery and
+reads. For each size it builds one deterministic CPU series using 1,024-point
+blocks and 1 ms spacing. Five trials start from fresh copies of that snapshot.
+Each appends the same 128 readings for that size. The benchmark checks the
+recovered and reopened point counts, the appended values, a historical block,
+and that checkpoint drains the WAL. [Original workload in PR #33](https://github.com/shrunk-db/shrunk/pull/33)
+
+Each CSV row gives file lengths and microsecond timings for a single trial.
+Checkpoint includes snapshot creation, all syncs, replacement validation and
+WAL truncation. Recovery is read-only open with the appended batch in the WAL.
+Reopen is read-only open after the checkpoint with an empty WAL. Query timings
+come from that reopened handle and cover one aligned historical block of
+1,024 readings and the 128 recent readings. Copying the seed and appending are
+outside the timed intervals.
+
+The logical bytes written during the v3 checkpoint are the new snapshot
+length. When Linux exposes `/proc/self/io`, the benchmark also reports the
+process's checkpoint-only changes in `wchar` and `write_bytes`. The former
+counts bytes written through system calls and the latter counts bytes
+attributed to the process by Linux at the storage layer. The latter can
+exclude filesystem journal traffic and tells nothing about storage firmware
+writes. Both columns are empty if the counters are unavailable. Set `TMPDIR`
+to a private directory on the filesystem to measure. The benchmark uses a warm
+page cache and a single series with an aligned existing tail. Results depend
+on compression, filesystem, storage and machine load.
+
+Measured against storage code at `ef7582f` with rustc 1.99.1 in release mode,
+Linux x86-64 on an Intel Core i5-8265U pinned to CPU 2, and `TMPDIR` on ext4
+with 4 KiB blocks. Times are medians of five trials. Each row had a 2,084-byte
+WAL. Application writes matched the full replacement snapshot length in every
+trial.
+
+| Existing points | App writes (B) | Linux writes (B) | App writes / WAL | Checkpoint (ms) | WAL recovery (ms) | Clean reopen (ms) | Historical query (µs) | Recent query (µs) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 110,500 | 110,592 | 53.0× | 1,715.33 | 0.79 | 0.78 | 37 | 7 |
+| 131,072 | 877,843 | 880,640 | 421.2× | 1,924.34 | 5.19 | 6.67 | 53 | 9 |
+| 524,288 | 3,509,243 | 3,510,272 | 1,683.9× | 1,913.72 | 18.25 | 18.86 | 37 | 6 |
+| 2,097,152 | 14,033,330 | 14,036,992 | 6,733.8× | 2,725.62 | 71.91 | 72.00 | 38 | 6 |
+
+At 2,097,152 existing points, the replacement grew by 900 bytes and the
+checkpoint wrote 14,033,330 bytes. Checkpoint latency varied on the shared
+machine. Individual samples in the five-trial run ranged from 1.44 to 6.46
+seconds. An earlier run of the same workload had per-size medians of about
+0.33 to 0.59 seconds. Compare timings on the same filesystem under similar
+load.
+
+See the [incremental checkpoint design](research/incremental-checkpoints.md)
+for publication, recovery and compatibility trade-offs.
 
 ## Formal checks
 
