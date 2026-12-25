@@ -41,12 +41,15 @@ as CSV. Without `--csv`, rows use spaces between columns and omit the header.
 
 ```text
 SELECT projection FROM series
-  [WHERE comparison [AND comparison ...]]
+  [WHERE expression]
   [ORDER BY timestamp [ASC | DESC]]
   [LIMIT nonnegative_integer] [;]
 
 projection  = * | timestamp | value | timestamp,value | value,timestamp
             | COUNT(*) | SUM(value) | MIN(value) | MAX(value) | AVG(value)
+expression  = term [OR term ...]
+term        = atom [AND atom ...]
+atom        = comparison | (expression)
 comparison  = timestamp operator time_literal | value operator finite_number
 time_literal = signed_integer | quoted_utc_timestamp
 operator    = = | != | <> | < | <= | > | >=
@@ -70,11 +73,21 @@ interval. Value comparisons use IEEE rules: stored NaNs match only `!=` and
 `<>` against a finite literal. Positive and negative zero compare equal.
 The parser rejects date-only strings, NULL, NaN and infinity as predicate literals.
 
+`AND` binds more tightly than `OR`. Use parentheses to apply a filter to
+both alternatives. With the sample data, this query returns only timestamp
+`1000`. Without the parentheses, timestamp `-1` would also match.
+
+```sql
+SELECT timestamp FROM "room A"
+WHERE (timestamp < 0 OR timestamp >= 1000) AND value < 10;
+```
+
 `*` expands to `timestamp,value`. Ordering is available for point projections
 and uses the timestamp even when only values are returned. The limit applies
 after filtering and ordering. To [page through points](Info.md#paginating-point-rows),
 use a positive limit and resume strictly after the last timestamp (`>` for
-ascending order, `<` for descending order).
+ascending order, `<` for descending order). Group any `OR` alternatives in
+parentheses before adding the cursor condition with `AND`.
 
 An aggregate yields one row. A positive limit retains that row, while zero
 suppresses it. A missing series
@@ -114,9 +127,10 @@ rollups and writes continue to use the existing interfaces.
 See [HTTP endpoints](Container.md) and the [CLI and library reference](Info.md).
 
 One statement and one series are supported. A statement may contain up to
-64 KiB of UTF-8 text and 64 comparisons in its WHERE clause. Exceeding
-either bound returns a limit error. Unsupported syntax, including
-joins, aliases, expressions, OR, GROUP BY, ORDER BY value and multiple
+64 KiB of UTF-8 text. The WHERE clause allows up to 64 comparisons and
+32 levels of nested parentheses. Exceeding any bound returns a limit error.
+Unsupported syntax, including joins, aliases, arithmetic expressions,
+GROUP BY, ORDER BY value and multiple
 statements, produces an error. SQLite database files and SQL writes are
 outside the scope of this query interface.
 
