@@ -19,6 +19,10 @@ use crate::Point;
 #[path = "aggregate_parallel.rs"]
 mod aggregate_parallel;
 
+#[cfg(test)]
+#[path = "predictor_sampling_bench.rs"]
+mod predictor_sampling_bench;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 const fn magic_for(v: u16) -> [u8; 8] {
@@ -272,18 +276,18 @@ impl<'a> ScanRange<'a> {
         }
     }
 
-    fn covers(self, b: &Block) -> bool {
+    fn covers(self, b: &Block, residual: BlockMatch) -> bool {
         let first = self.excluded.partition_point(|ts| *ts < b.t_min);
         self.predicates.is_empty()
             && self.start <= b.t_min
             && b.t_max <= self.end
             && self.excluded.get(first).is_none_or(|ts| *ts > b.t_max)
-            && WhereExpr::block_and(self.residual, b) == BlockMatch::All
+            && residual == BlockMatch::All
     }
 }
 
 enum ScanInput<'a> {
-    Block(&'a Block),
+    Block(&'a Block, BlockMatch),
     Point(Point),
 }
 
@@ -454,7 +458,9 @@ impl Series {
                 st.blocks_skipped_time += blocks.len() + 1;
                 break;
             }
-            match visit(ScanInput::Block(b))? {
+            let residual_match = WhereExpr::block_and(range.residual, b);
+            // Even a skipped block can mark the end of the last requested bucket.
+            match visit(ScanInput::Block(b, residual_match))? {
                 ScanStep::Stop => {
                     stopped = true;
                     break;
@@ -466,7 +472,6 @@ impl Series {
                 }
                 ScanStep::Continue => {}
             }
-            let residual_match = WhereExpr::block_and(range.residual, b);
             if residual_match == BlockMatch::NoneByTime {
                 st.blocks_skipped_time += 1;
                 continue;
@@ -774,11 +779,13 @@ impl Db {
         }
         let (stats, _) = s.scan(range, limit_zero, |input| {
             match input {
-                ScanInput::Block(b) if range.covers(b) && acc.fold_block(agg, b) => {
+                ScanInput::Block(b, residual)
+                    if range.covers(b, residual) && acc.fold_block(agg, b) =>
+                {
                     return Ok(ScanStep::FoldedBlock);
                 }
                 ScanInput::Point(p) => acc.fold(agg, p.value),
-                ScanInput::Block(_) => {}
+                ScanInput::Block(..) => {}
             }
             Ok(ScanStep::Continue)
         })?;
@@ -843,7 +850,11 @@ impl Db {
         if width <= 0 {
             return Err(Error::InvalidInput("interval must be positive".into()));
         }
-        debug_assert!(!range.descending);
+        if range.descending {
+            return Err(Error::InvalidInput(
+                "bucket scans require ascending order".into(),
+            ));
+        }
         let s = self.get_series(series)?;
         let mut current = None::<(i64, AggAcc)>;
         let mut rows = Vec::new();
@@ -858,7 +869,7 @@ impl Db {
         };
         let (stats, stopped) = s.scan(range, limit == 0, |input| {
             let ts = match input {
-                ScanInput::Block(b) => b.t_min,
+                ScanInput::Block(b, _) => b.t_min,
                 ScanInput::Point(p) => p.ts,
             };
             let key = ts.div_euclid(width);
@@ -866,6 +877,8 @@ impl Db {
                 .as_ref()
                 .is_some_and(|(previous, _)| *previous != key)
             {
+                // Finish the previous bucket before counting it toward LIMIT.
+                // The new input has not been folded yet.
                 flush(&mut current, &mut rows)?;
                 if rows.len() == limit {
                     return Ok(ScanStep::Stop);
@@ -873,9 +886,9 @@ impl Db {
             }
 
             match input {
-                ScanInput::Block(b) => {
+                ScanInput::Block(b, residual) => {
                     if key == b.t_max.div_euclid(width)
-                        && range.covers(b)
+                        && range.covers(b, residual)
                         && current
                             .get_or_insert_with(|| (key, AggAcc::default()))
                             .1

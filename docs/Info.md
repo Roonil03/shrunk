@@ -150,9 +150,10 @@ the statement.
 
 #### Paginating point rows
 
-Pair `ORDER BY timestamp` with `LIMIT` and include the timestamp in the
-projection. For the next page, use the last returned timestamp as an exclusive
-bound with `timestamp < last_timestamp` for descending order or
+Use `ORDER BY timestamp` with a positive `LIMIT` and include the timestamp
+in the projection. `LIMIT 0` returns no cursor. For the next page, use the last
+returned timestamp as an exclusive bound with
+`timestamp < last_timestamp` for descending order or
 `timestamp > last_timestamp` for ascending order. Keep the same order and
 filters throughout. Group an OR expression with parentheses before joining it
 to the cursor bound with AND. Each timestamp is unique within a series, so
